@@ -11,9 +11,19 @@ const DISABLED_CHROMIUM_FEATURES = [
 
 // Chromium holds port messages after a key press until the next frame, and backend terminal output arrives on a port.
 const BACKEND_CORE_DISABLED_CHROMIUM_FEATURES = ['DeferRendererTasksAfterInput'] as const
+// EcoQoS parks unfocused Windows renderers on throttled E-cores while agents stream (#84904).
+const WINDOWS_DISABLED_CHROMIUM_FEATURES = ['UseEcoQoSForBackgroundProcess'] as const
 
-export function disabledChromiumFeatures(coreInBackend: boolean): readonly string[] {
-  return coreInBackend
-    ? [...DISABLED_CHROMIUM_FEATURES, ...BACKEND_CORE_DISABLED_CHROMIUM_FEATURES]
-    : DISABLED_CHROMIUM_FEATURES
+export function disabledChromiumFeatures(
+  coreInBackend: boolean,
+  platform: NodeJS.Platform = process.platform
+): readonly string[] {
+  if (!coreInBackend && platform !== 'win32') {
+    return DISABLED_CHROMIUM_FEATURES
+  }
+  return [
+    ...DISABLED_CHROMIUM_FEATURES,
+    ...(coreInBackend ? BACKEND_CORE_DISABLED_CHROMIUM_FEATURES : []),
+    ...(platform === 'win32' ? WINDOWS_DISABLED_CHROMIUM_FEATURES : [])
+  ]
 }
