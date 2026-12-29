@@ -3,7 +3,11 @@ import type { ForegroundTerminalOutputTarget } from '../terminal-output/pane-ter
 import { recordTerminalWebglDiagnostic } from '../../../../../shared/terminal/diagnostics/terminal-webgl-diagnostics'
 import { isElementInVisiblePaneManager } from '../pane-manager-registry'
 import { getWindowParkVisible } from '../../window-activity/window-park-visibility'
+import { presentPaneViewport } from './pane-viewport-present'
+import { shrinkHiddenWebglAtlasTextures } from './terminal-webgl-atlas-shrink'
 import {
+  isMacDesktopAtlasRebuild,
+  isTerminalWebglAtlasRebuildEnabled,
   isTerminalWebglAtlasRebuildParked,
   rebuildingTerminalWebglAtlasParkWatch,
   terminalWebglAtlasInteractionEndsAt,
@@ -11,22 +15,18 @@ import {
 } from './terminal-webgl-atlas-rebuild-interaction'
 import { paneIsCoveredByNativeChat } from '@/lib/pane-manager/pane-focus/native-chat-covered-pane'
 
-// A 4096² merged page means the shared atlas reached ~64 MiB; on Apple GPUs each context keeps its upload memory until the context is destroyed (GiBs across panes).
+// A 4096² merged page means the shared atlas reached ~64 MiB per page (up to 1 GiB across 16 pages in Canvas2D + per-context GPU textures).
 const ATLAS_REBUILD_PAGE_SIZE = 4096
 const ATLAS_REBUILD_MIN_INTERVAL_MS = 60_000
-// A rebuild recreates its atlas's contexts one per frame, so it waits for output into that atlas to pause and for user input to stop; output that never pauses keeps the memory, as before this change.
+// A rebuild or in-place reclaim waits for output into that atlas to pause and for user input to stop; output that never pauses keeps the memory, as before this change.
 const ATLAS_REBUILD_QUIET_MS = 2_000
 // A quiet atlas blocked by an on-screen synchronized-output frame looks again this soon; xterm's watchdog closes a frame within a second.
 const ATLAS_REBUILD_FRAME_RETRY_MS = 250
 const ATLAS_REBUILD_MAX_FRAME_RETRIES = 8
-// Only macOS was measured retaining it (desktop app and Mac browsers); elsewhere a mass context recreate risks the driver's context budget. Touch excludes iPadOS desktop-mode agents.
-const ATLAS_MEMORY_REBUILD_ENABLED =
-  typeof navigator !== 'undefined' &&
-  navigator.userAgent.includes('Macintosh') &&
-  !(navigator.maxTouchPoints > 0)
 
 // xterm's shared TextureAtlas, read from the addon's private renderer: its identity, and clearTexture to empty it in place.
 type GlyphAtlas = { readonly pages: readonly unknown[]; clearTexture?: () => void }
+type WebglRendererInternals = { _charAtlas?: unknown; _gl?: { isContextLost?: () => boolean } }
 type PaneFilter = (pane: ManagedPaneInternal) => boolean
 /** Rechecked on each pane's own frame: 'skip' leaves it detached until reveal, 'wait' holds it a frame. */
 export type DeferredReattachVerdict = 'now' | 'wait' | 'skip'
@@ -55,16 +55,22 @@ const dueAtlases = new Set<GlyphAtlas>()
 // Chat-covered panes a rebuild left detached; the cover's unmount gives them WebGL back.
 const coveredDetachedPanes = new WeakMap<ManagedPaneInternal['terminal'], ManagedPaneInternal>()
 
+function rendererOf(pane: ManagedPaneInternal): WebglRendererInternals | undefined {
+  const renderer =
+    pane.webglAddon && '_renderer' in pane.webglAddon ? pane.webglAddon._renderer : null
+  return typeof renderer === 'object' && renderer !== null
+    ? (renderer satisfies WebglRendererInternals)
+    : undefined
+}
+
 function atlasOf(pane: ManagedPaneInternal): GlyphAtlas | undefined {
-  const addon = pane.webglAddon
-  if (!addon || !('_renderer' in addon)) {
-    return undefined
-  }
-  const renderer = addon._renderer
-  if (typeof renderer !== 'object' || renderer === null || !('_charAtlas' in renderer)) {
-    return undefined
-  }
-  return isGlyphAtlas(renderer._charAtlas) ? renderer._charAtlas : undefined
+  const charAtlas = rendererOf(pane)?._charAtlas
+  return isGlyphAtlas(charAtlas) ? charAtlas : undefined
+}
+
+function hasLiveWebglContext(pane: ManagedPaneInternal): boolean {
+  const gl = !pane.webglDisabledAfterContextLoss ? rendererOf(pane)?._gl : undefined
+  return typeof gl?.isContextLost === 'function' && !gl.isContextLost()
 }
 
 function isGlyphAtlas(value: unknown): value is GlyphAtlas {
@@ -192,13 +198,19 @@ function rebuildDueAtlases(): void {
       }
       continue
     }
+    const targetPanes = isMacDesktopAtlasRebuild
+      ? atlasPanes
+      : atlasPanes.filter(hasLiveWebglContext)
     attempted = true
-    // Emptied in place, so every recreated context joins a small atlas; destroying each old context frees what it retained. It rebuilds again only after a new large page and new output.
-    atlas.clearTexture?.()
     forgetDue(atlas)
     atlasesWithLargePage.delete(atlas)
     atlasesWithOutput.delete(atlas)
-    panes.push(...atlasPanes)
+    if (targetPanes.length === 0) {
+      continue
+    }
+    // Emptied in place before any repaint or context recreate so every owner converges on one small atlas.
+    atlas.clearTexture?.()
+    panes.push(...targetPanes)
   }
   if (attempted) {
     lastAttemptAt = now
@@ -207,6 +219,25 @@ function rebuildDueAtlases(): void {
     scheduleRebuild()
   }
   if (panes.length === 0) {
+    return
+  }
+  if (!isMacDesktopAtlasRebuild) {
+    // Non-macOS reclaims 4096² pages in place without recreating WebGL contexts (#16759/#21800).
+    const startedAt = performance.now()
+    let repainted = 0
+    for (const pane of panes) {
+      shrinkHiddenWebglAtlasTextures(pane.webglAddon)
+      if (onScreen(pane)) {
+        presentPaneViewport(pane)
+        repainted++
+      }
+    }
+    recordTerminalWebglDiagnostic('webgl-atlas-reclaim', {
+      panes: panes.length,
+      repainted,
+      reason: 'atlas-memory',
+      durationMs: Math.round(performance.now() - startedAt)
+    })
     return
   }
   // Decided before any detach: detaching changes layout, and reading rects afterwards forces one layout per pane.
@@ -258,7 +289,7 @@ function scheduleRebuild(): void {
 /** Tracks an attached WebGL pane for the renderer's lifetime. */
 export function trackTerminalWebglAtlasPane(pane: ManagedPaneInternal): void {
   coveredDetachedPanes.delete(pane.terminal)
-  if (ATLAS_MEMORY_REBUILD_ENABLED) {
+  if (isTerminalWebglAtlasRebuildEnabled) {
     attachedPanes.set(pane.terminal, pane)
     indexOwner(pane)
   }
@@ -306,7 +337,7 @@ export function handleTerminalWebglAtlasPage(
   page: { width: number },
   pane: ManagedPaneInternal
 ): void {
-  if (!ATLAS_MEMORY_REBUILD_ENABLED || attachedPanes.get(pane.terminal) !== pane) {
+  if (!isTerminalWebglAtlasRebuildEnabled || attachedPanes.get(pane.terminal) !== pane) {
     return
   }
   // xterm forwards every page event to each renderer sharing the atlas, so this also completes the owner index.

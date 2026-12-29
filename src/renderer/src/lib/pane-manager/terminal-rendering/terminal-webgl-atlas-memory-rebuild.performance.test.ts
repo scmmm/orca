@@ -6,6 +6,7 @@ import type * as AtlasMemoryRebuild from './terminal-webgl-atlas-memory-rebuild'
 const QUIET = 2_000
 const INTERVAL = 60_000
 const MAC_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron'
+const WIN_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron'
 const LARGE_PAGE = { width: 4096 }
 
 const rebuilds: ManagedPaneInternal[][] = []
@@ -38,9 +39,18 @@ function fakePane(
   atlas: FakeAtlas,
   visible = true,
   displayed = true,
-  covered = false
+  covered = false,
+  contextLost = false
 ) {
-  const terminal = { modes: { synchronizedOutputMode: false } }
+  let refreshes = 0
+  let texShrinks = 0
+  const terminal = {
+    rows: 24,
+    modes: { synchronizedOutputMode: false },
+    refresh: () => {
+      refreshes++
+    }
+  }
   const container = {
     getClientRects: () => (displayed ? [{}] : []),
     querySelector: () => (covered ? {} : null)
@@ -48,11 +58,34 @@ function fakePane(
   if (visible) {
     visibleContainers.add(container)
   }
-  const renderer = { _charAtlas: atlas }
-  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the module reads only terminal modes, container rects, chat cover and the addon's atlas identity, all supplied here.
+  const renderer = {
+    _charAtlas: atlas,
+    _gl: {
+      TEXTURE0: 0x84c0,
+      TEXTURE_2D: 0x0de1,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      isContextLost: () => contextLost,
+      activeTexture: () => {},
+      bindTexture: () => {},
+      texImage2D: () => {
+        texShrinks++
+      },
+      flush: () => {}
+    },
+    _glyphRenderer: {
+      _atlasTextures: [
+        { texture: {}, version: 1 },
+        { texture: {}, version: 2 }
+      ],
+      _uploadedTextureCount: 2
+    }
+  }
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: the module reads only terminal modes/refresh, container rects, chat cover and the addon's atlas/GL internals, all supplied here.
   const pane = {
     terminal,
     container,
+    webglDisabledAfterContextLoss: false,
     webglAddon: { _renderer: renderer }
   } as unknown as ManagedPaneInternal
   atlasModule.trackTerminalWebglAtlasPane(pane)
@@ -60,6 +93,12 @@ function fakePane(
     pane,
     terminal,
     renderer,
+    get refreshes() {
+      return refreshes
+    },
+    get texShrinks() {
+      return texShrinks
+    },
     output: () => atlasModule.noteTerminalWebglAtlasOutput(pane.terminal)
   }
 }
@@ -151,5 +190,33 @@ describe('terminal WebGL atlas-memory rebuild', () => {
     await vi.advanceTimersByTimeAsync(QUIET + 3 * INTERVAL)
     expect(rebuilds).toHaveLength(0)
     expect(atlasReads.count).toBe(0)
+  })
+
+  it('reclaims a grown Windows atlas in place without recreating contexts, skipping lost contexts', async () => {
+    const atlas = await loadModule({ userAgent: WIN_AGENT, maxTouchPoints: 10 })
+    const grown = newAtlas()
+    const visible = fakePane(atlas, grown)
+    const hidden = fakePane(atlas, grown, false)
+    const covered = fakePane(atlas, grown, true, true, true)
+    const lostAtlas = newAtlas()
+    const lost = fakePane(atlas, lostAtlas, true, true, false, true)
+
+    visible.output()
+    lost.output()
+    atlas.handleTerminalWebglAtlasPage(LARGE_PAGE, visible.pane)
+    atlas.handleTerminalWebglAtlasPage(LARGE_PAGE, lost.pane)
+    await vi.advanceTimersByTimeAsync(QUIET)
+
+    expect(rebuilds).toHaveLength(0)
+    expect(grown.clears).toBe(1)
+    expect(visible.texShrinks).toBe(2)
+    expect(hidden.texShrinks).toBe(2)
+    expect(covered.texShrinks).toBe(2)
+    expect(visible.refreshes).toBe(1)
+    expect(hidden.refreshes).toBe(0)
+    expect(covered.refreshes).toBe(0)
+    expect(lostAtlas.clears).toBe(0)
+    expect(lost.texShrinks).toBe(0)
+    expect(lost.refreshes).toBe(0)
   })
 })

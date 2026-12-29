@@ -22,11 +22,20 @@ export function terminalWebglAtlasInteractionHoldMs(): number {
   return Math.max(0, terminalWebglAtlasInteractionEndsAt() - performance.now())
 }
 
-// Clicks, wheel scrolls, keys and focus changes anywhere in the window (tab switches, scrolling, the chat composer, coming back to the window) count as input too, and so do clicks into an embedded browser page, which main reports, and the window being shown again.
-if (
+// Touch excludes iPadOS desktop-mode agents on Macintosh while keeping touchscreen Windows/Linux laptops enabled.
+export const isMacDesktopAtlasRebuild =
   typeof navigator !== 'undefined' &&
   navigator.userAgent.includes('Macintosh') &&
-  !(navigator.maxTouchPoints > 0) &&
+  !(navigator.maxTouchPoints > 0)
+export const isTerminalWebglAtlasRebuildEnabled =
+  isMacDesktopAtlasRebuild ||
+  (typeof navigator !== 'undefined' &&
+    /Windows|Linux/.test(navigator.userAgent) &&
+    !navigator.userAgent.includes('Android'))
+
+// Clicks, wheel scrolls, keys and focus changes anywhere in the window (tab switches, scrolling, the chat composer, coming back to the window) count as input too, and so do clicks into an embedded browser page, which main reports, and the window being shown again.
+if (
+  isTerminalWebglAtlasRebuildEnabled &&
   typeof window !== 'undefined' &&
   window.addEventListener
 ) {
