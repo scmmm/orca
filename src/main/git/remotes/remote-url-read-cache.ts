@@ -3,6 +3,7 @@ import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-pla
 import { wslDistroForCommand } from '#shared/file-access/wsl-paths'
 import type { GitAdmissionTier } from '#shared/rpc-contract/source-control/git-admission-tier-params'
 import { readLocalGitConfigSignature } from '../../github/repositories/local-git-config-signature'
+import { readEffectiveLocalGitConfigSignature } from './effective-git-config-signature'
 import { gitExecFileAsync } from '../command-runner/git-exec-file'
 import { routeLocalGitOptions } from '../command-runner/host-routing/local-git-runtime-route'
 import { withRepositoryGitCause } from '../repository-git-cause'
@@ -18,12 +19,11 @@ export type RemoteUrlProbeContext = {
   admissionTier?: GitAdmissionTier
 }
 
-const SIGNED_REMOTE_URL_CACHE_TTL_MS = 5 * 60_000
 const REMOTE_URL_CACHE_MAX_ENTRIES = 512
 
 type CachedRemoteUrl =
-  | { kind: 'url'; stdout: string; configSignature: string; expiresAt: number }
-  | { kind: 'missing'; configSignature: string; expiresAt: number }
+  | { kind: 'url'; stdout: string; configSignature: string }
+  | { kind: 'missing'; configSignature: string }
 
 const remoteUrlCache = new Map<string, CachedRemoteUrl>()
 const remoteUrlInFlight: CoalescedProbes<string> = new Map()
@@ -48,12 +48,7 @@ function remoteUrlCacheKey(context: RemoteUrlProbeContext, remoteName: string): 
   return `local:${context.wslDistro ?? 'host'}\0${normalizeRuntimePathForComparison(context.repoPath)}\0${remoteName}`
 }
 
-function pruneRemoteUrlCache(now: number): void {
-  for (const [key, entry] of remoteUrlCache) {
-    if (entry.expiresAt <= now) {
-      remoteUrlCache.delete(key)
-    }
-  }
+function pruneRemoteUrlCache(): void {
   while (remoteUrlCache.size > REMOTE_URL_CACHE_MAX_ENTRIES) {
     const oldestKey = remoteUrlCache.keys().next().value
     if (oldestKey === undefined) {
@@ -94,7 +89,7 @@ export async function readRemoteUrl(
   const effectiveSignature = effective.wslDistro ? undefined : configSignature
   const scope = sharedRemoteUrlReads.getStore()
   if (!scope?.open) {
-    return readSignedRemoteUrl(effective, remoteName, effectiveSignature)
+    return readSignedRemoteUrl(effective, remoteName)
   }
   const key = [
     effective.wslDistro ?? '',
@@ -118,7 +113,7 @@ export async function readRemoteUrl(
         : readLocalGitConfigSignature(effective)
     read = {
       configSignature: readSignature,
-      url: readSignature.then((sig) => readSignedRemoteUrl(effective, remoteName, sig))
+      url: readSignature.then(() => readSignedRemoteUrl(effective, remoteName))
     }
     scope.reads.set(key, read)
   }
@@ -127,17 +122,14 @@ export async function readRemoteUrl(
 
 async function readSignedRemoteUrl(
   context: RemoteUrlProbeContext,
-  remoteName: string,
-  providedSignature?: string
+  remoteName: string
 ): Promise<string> {
   const cacheKey = remoteUrlCacheKey(context, remoteName)
-  const now = Date.now()
-  pruneRemoteUrlCache(now)
   const configSignatureBefore = context.wslDistro
     ? undefined
-    : (providedSignature ?? (await readLocalGitConfigSignature(context)))
+    : await readEffectiveLocalGitConfigSignature(context)
   const cached = remoteUrlCache.get(cacheKey)
-  if (cached && cached.expiresAt > now) {
+  if (cached) {
     if (configSignatureBefore !== undefined && configSignatureBefore === cached.configSignature) {
       if (cached.kind === 'missing') {
         throw missingRemoteError(remoteName)
@@ -157,17 +149,13 @@ async function readSignedRemoteUrl(
     if (configSignatureBefore === undefined) {
       return
     }
-    const configSignature = await readLocalGitConfigSignature(context)
+    const configSignature = await readEffectiveLocalGitConfigSignature(context)
     if (configSignature !== configSignatureBefore) {
       return
     }
-    const cachedAt = Date.now()
-    remoteUrlCache.set(cacheKey, {
-      ...entry,
-      configSignature,
-      expiresAt: cachedAt + SIGNED_REMOTE_URL_CACHE_TTL_MS
-    })
-    pruneRemoteUrlCache(cachedAt)
+    remoteUrlCache.delete(cacheKey)
+    remoteUrlCache.set(cacheKey, { ...entry, configSignature })
+    pruneRemoteUrlCache()
   }
   return runCoalescedProbe(remoteUrlInFlight, inFlightKey, async (ownsKey) => {
     try {

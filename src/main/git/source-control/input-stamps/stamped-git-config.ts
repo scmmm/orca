@@ -1,6 +1,8 @@
 import * as path from 'node:path'
 import { BoundedMap } from '../../../../shared/collections/bounded-map'
 import { InFlightPromiseDedupe } from '../../../../shared/concurrency/in-flight-promise-dedupe'
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
+import { stripWin32LongPathPrefix } from '#shared/file-access/windows-path-access'
 import { wslDistroForCommand } from '../../../../shared/file-access/wsl-paths'
 import {
   gitReadOptionsForWorktree,
@@ -100,6 +102,12 @@ function runsGitInWsl(worktreePath: string, options: GitRuntimeOptions): boolean
   return Boolean(routed.wslDistro || wslDistroForCommand(worktreePath))
 }
 
+function stampedConfigCacheKey(worktreePath: string): string {
+  const pathWithoutLongPrefix =
+    process.platform === 'win32' ? stripWin32LongPathPrefix(worktreePath) : worktreePath
+  return normalizeRuntimePathForComparison(pathWithoutLongPrefix)
+}
+
 /** Read config once and reuse it while every stamped input is unchanged, so polls spawn nothing; null when unstampable. */
 export async function readStampedGitConfig(
   worktreePath: string,
@@ -109,7 +117,7 @@ export async function readStampedGitConfig(
   if (runsGitInWsl(worktreePath, options)) {
     return null
   }
-  const key = worktreePath
+  const key = stampedConfigCacheKey(worktreePath)
   const cached = cachedConfigs.get(key)
   if (
     cached?.stamp &&
@@ -165,7 +173,7 @@ async function tryReuseSharedRepoConfig(
     return null
   }
   const config = buildStampedGitConfig(shared, files, locations)
-  cachedConfigs.set(worktreePath, {
+  cachedConfigs.set(stampedConfigCacheKey(worktreePath), {
     config,
     stamp: canProveUnchangedByStamp(fullStamp) ? fullStamp : null,
     gitDir: locations.gitDir,
@@ -282,7 +290,7 @@ async function readUncachedConfig(
   const config = buildStampedGitConfig(parsed, files, locations)
   const provable = files.length === stampedFiles.length && canProveUnchangedByStamp(stampBefore)
   const atMs = performance.now()
-  cachedConfigs.set(worktreePath, {
+  cachedConfigs.set(stampedConfigCacheKey(worktreePath), {
     config,
     stamp: provable ? stampBefore : null,
     gitDir: locations.gitDir,

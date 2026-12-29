@@ -2,13 +2,14 @@
 // previously spawned uncached `git remote get-url` and `git remote -v` processes on every call even
 // when `.git/config` was unchanged.
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as gitRunner from '../command-runner/git-exec-file'
-import { _resetRemoteNameListingCache } from './remote-name-listing'
+import { _resetRemoteNameListingCache, listCachedRemoteNames } from './remote-name-listing'
 import { readRemoteUrl } from './remote-url-probe'
+import { _resetRemoteVerboseCache, readCachedRemoteVerbose } from './remote-verbose-cache'
 import { getRemoteUrl } from './repo-remote-queries'
 
 const roots: string[] = []
@@ -66,6 +67,7 @@ beforeEach(() => {
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   vi.useFakeTimers({ shouldAdvanceTime: true })
   _resetRemoteNameListingCache()
+  _resetRemoteVerboseCache()
 })
 
 afterEach(async () => {
@@ -138,5 +140,50 @@ describe('signed remote URL and stand-in probe caching', () => {
     expect(firstUrl?.trim()).toBe('https://github.com/stablyai/orca-old.git')
     expect(secondUrl?.trim()).toBe('https://github.com/stablyai/orca-new.git')
     expect(calls).toBe(2)
+  })
+
+  it('keeps signed remote caches valid past 10m without respawning and invalidates immediately on global insteadOf edit', async () => {
+    const repoPath = await createRepo()
+    const globalConfig = join(repoPath, '..', 'global.gitconfig')
+    await writeFile(globalConfig, '')
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig)
+    git(repoPath, ['remote', 'add', 'origin', 'https://example.invalid/stablyai/orca.git'])
+    // Settle past the 2s racy-write hash window before the initial signed read.
+    vi.setSystemTime(Math.max(Date.now(), vi.getRealSystemTime()) + 5_000)
+
+    const spawns = spyRemoteSpawns()
+    await expect(readRemoteUrl({ repoPath }, 'origin')).resolves.toBe(
+      'https://example.invalid/stablyai/orca.git\n'
+    )
+    await expect(listCachedRemoteNames(repoPath, null)).resolves.toEqual(['origin'])
+    await expect(readCachedRemoteVerbose(repoPath)).resolves.toContain(
+      'origin\thttps://example.invalid/stablyai/orca.git (fetch)'
+    )
+    expect(spawns.getUrlCount()).toBe(1)
+    expect(spawns.remoteNameCount()).toBe(1)
+    expect(spawns.remoteVerboseCount()).toBe(1)
+
+    // Advancing past 10 minutes with unchanged config revalidates by stat with zero respawns.
+    vi.setSystemTime(Date.now() + 11 * 60_000)
+    await expect(readRemoteUrl({ repoPath: alternatePath(repoPath) }, 'origin')).resolves.toBe(
+      'https://example.invalid/stablyai/orca.git\n'
+    )
+    await expect(listCachedRemoteNames(alternatePath(repoPath), null)).resolves.toEqual(['origin'])
+    await expect(readCachedRemoteVerbose(alternatePath(repoPath))).resolves.toContain(
+      'origin\thttps://example.invalid/stablyai/orca.git (fetch)'
+    )
+    expect(spawns.getUrlCount()).toBe(1)
+    expect(spawns.remoteNameCount()).toBe(1)
+    expect(spawns.remoteVerboseCount()).toBe(1)
+
+    // Global insteadOf rewrite invalidates remoteUrlCache immediately.
+    await writeFile(
+      globalConfig,
+      '[url "https://mirror.invalid/"]\n\tinsteadOf = https://example.invalid/\n'
+    )
+    await expect(readRemoteUrl({ repoPath }, 'origin')).resolves.toBe(
+      'https://mirror.invalid/stablyai/orca.git\n'
+    )
+    expect(spawns.getUrlCount()).toBe(2)
   })
 })

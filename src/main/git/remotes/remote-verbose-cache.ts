@@ -9,13 +9,11 @@ import { runCoalescedProbe, type CoalescedProbes } from './coalesced-probe'
 import { REMOTE_URL_PROBE_TIMEOUT_MS } from './remote-git-probe-timeout'
 import { isRemoteListingKnownEmpty } from './remote-name-listing'
 
-const SIGNED_REMOTE_VERBOSE_TTL_MS = 5 * 60_000
 const REMOTE_VERBOSE_CACHE_MAX_ENTRIES = 512
 
 type CachedRemoteVerbose = {
   stdout: string
   configSignature: string
-  expiresAt: number
 }
 
 export type RemoteVerboseReadOptions = {
@@ -44,12 +42,7 @@ function remoteVerboseCacheKey(
   return `local:${effectiveWslDistro ?? 'host'}\0${hostGit ? 'hostGit' : 'auto'}\0${normalizeRuntimePathForComparison(repoPath)}`
 }
 
-function pruneRemoteVerboseCache(now: number): void {
-  for (const [key, entry] of remoteVerboseCache) {
-    if (entry.expiresAt <= now) {
-      remoteVerboseCache.delete(key)
-    }
-  }
+function pruneRemoteVerboseCache(): void {
   while (remoteVerboseCache.size > REMOTE_VERBOSE_CACHE_MAX_ENTRIES) {
     const oldestKey = remoteVerboseCache.keys().next().value
     if (oldestKey === undefined) {
@@ -60,7 +53,7 @@ function pruneRemoteVerboseCache(now: number): void {
 }
 
 /**
- * Reads `git remote -v` with config-signature caching (5m TTL) and in-flight coalescing across callers.
+ * Reads `git remote -v` with effective config-signature revalidation and in-flight coalescing across callers.
  * Unsigned runtimes (WSL/UNC/hostGit) share in-flight reads only and never cache stale results.
  */
 export async function readCachedRemoteVerbose(
@@ -83,15 +76,13 @@ export async function readCachedRemoteVerbose(
     ...(effectiveWslDistro ? { wslDistro: effectiveWslDistro } : {})
   }
   const cacheKey = remoteVerboseCacheKey(repoPath, effectiveWslDistro, hostGit)
-  const now = Date.now()
-  pruneRemoteVerboseCache(now)
   const configSignatureBefore =
     effectiveWslDistro || hostGit
       ? undefined
       : await readEffectiveLocalGitConfigSignature(configContext)
   options.signal?.throwIfAborted()
   const cached = remoteVerboseCache.get(cacheKey)
-  if (cached && cached.expiresAt > now) {
+  if (cached) {
     if (configSignatureBefore !== undefined && configSignatureBefore === cached.configSignature) {
       return cached.stdout
     }
@@ -138,12 +129,9 @@ export async function readCachedRemoteVerbose(
     if (configSignatureBefore !== undefined) {
       const configSignatureAfter = await readEffectiveLocalGitConfigSignature(configContext)
       if (configSignatureAfter === configSignatureBefore) {
-        remoteVerboseCache.set(cacheKey, {
-          stdout,
-          configSignature: configSignatureAfter,
-          expiresAt: Date.now() + SIGNED_REMOTE_VERBOSE_TTL_MS
-        })
-        pruneRemoteVerboseCache(Date.now())
+        remoteVerboseCache.delete(cacheKey)
+        remoteVerboseCache.set(cacheKey, { stdout, configSignature: configSignatureAfter })
+        pruneRemoteVerboseCache()
       }
     }
     return stdout
@@ -155,13 +143,9 @@ export async function readCachedRemoteVerbose(
     if (ownsKey() && configSignatureBefore !== undefined) {
       const configSignatureAfter = await readEffectiveLocalGitConfigSignature(configContext)
       if (configSignatureAfter === configSignatureBefore) {
-        const cachedAt = Date.now()
-        remoteVerboseCache.set(cacheKey, {
-          stdout,
-          configSignature: configSignatureAfter,
-          expiresAt: cachedAt + SIGNED_REMOTE_VERBOSE_TTL_MS
-        })
-        pruneRemoteVerboseCache(cachedAt)
+        remoteVerboseCache.delete(cacheKey)
+        remoteVerboseCache.set(cacheKey, { stdout, configSignature: configSignatureAfter })
+        pruneRemoteVerboseCache()
       }
     }
     return stdout

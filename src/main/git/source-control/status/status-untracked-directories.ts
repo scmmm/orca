@@ -22,7 +22,7 @@ export function readStatusStampedGitConfig(
 ): Promise<StampedGitConfig | null> {
   return isUncPath(worktreePath)
     ? Promise.resolve(null)
-    : readStampedGitConfig(worktreePath, options)
+    : readStampedGitConfig(worktreePath, options, { revalidateAgedByStat: true })
 }
 
 /** Git's untracked cache only serves scans in its stored mode, which follows `status.showUntrackedFiles`. */

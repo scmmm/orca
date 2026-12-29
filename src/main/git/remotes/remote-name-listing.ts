@@ -13,13 +13,13 @@ export type RemoteNameListingGitOptions = {
   admissionTier?: GitAdmissionTier
 }
 
-const SIGNED_REMOTE_NAME_LISTING_TTL_MS = 5 * 60_000
 export const UNSIGNED_REMOTE_NAME_LISTING_TTL_MS = 30_000
 const REMOTE_NAME_LISTING_CACHE_MAX_ENTRIES = 512
 
 type CachedRemoteNames = {
   remotes: string[]
-  expiresAt: number
+  /** Present only for unsigned entries (WSL/SSH); signed entries revalidate by config signature. */
+  expiresAt?: number
   configSignature?: string
   /** When the read behind this listing ran Git, in read order; a read that ran earlier never replaces it. */
   readOrder: number
@@ -63,9 +63,13 @@ function remoteNameListingCacheKey(
   return `local:${localGitOptions.wslDistro ?? 'host'}\0${normalizeRuntimePathForComparison(repoPath)}`
 }
 
+function isUnsignedEntryExpired(entry: CachedRemoteNames, now: number): boolean {
+  return entry.configSignature === undefined && (entry.expiresAt ?? 0) <= now
+}
+
 function pruneRemoteNameListingCache(now: number): void {
   for (const [key, entry] of remoteNameListingCache) {
-    if (entry.expiresAt <= now) {
+    if (isUnsignedEntryExpired(entry, now)) {
       remoteNameListingCache.delete(key)
     }
   }
@@ -112,7 +116,7 @@ export async function listCachedRemoteNames(
   const now = Date.now()
   pruneRemoteNameListingCache(now)
   const cached = remoteNameListingCache.get(cacheKey)
-  if (cached && cached.expiresAt > now) {
+  if (cached && !isUnsignedEntryExpired(cached, now)) {
     if (cached.configSignature !== undefined) {
       const currentSignature = await readEffectiveLocalGitConfigSignature(
         listingGitConfigContext(repoPath, effectiveOptions)
@@ -147,14 +151,12 @@ export async function listCachedRemoteNames(
           ? configSignatureAfter
           : undefined
       if (!hasNewerListing(cacheKey, readOrder)) {
+        remoteNameListingCache.delete(cacheKey)
         remoteNameListingCache.set(cacheKey, {
           remotes,
-          expiresAt:
-            Date.now() +
-            (configSignature
-              ? SIGNED_REMOTE_NAME_LISTING_TTL_MS
-              : UNSIGNED_REMOTE_NAME_LISTING_TTL_MS),
-          ...(configSignature ? { configSignature } : {}),
+          ...(configSignature
+            ? { configSignature }
+            : { expiresAt: Date.now() + UNSIGNED_REMOTE_NAME_LISTING_TTL_MS }),
           readOrder
         })
         pruneRemoteNameListingCache(Date.now())
@@ -181,7 +183,6 @@ export async function readSignedCachedRemoteNames(
   if (
     cached &&
     cached.configSignature !== undefined &&
-    cached.expiresAt > Date.now() &&
     cached.configSignature === configSignature
   ) {
     return { remotes: cached.remotes, configSignature }
@@ -209,14 +210,13 @@ export async function rememberSignedRemoteNames(
     return
   }
   const cacheKey = remoteNameListingCacheKey(repoPath, effectiveOptions)
-  const now = Date.now()
+  remoteNameListingCache.delete(cacheKey)
   remoteNameListingCache.set(cacheKey, {
     remotes,
-    expiresAt: now + SIGNED_REMOTE_NAME_LISTING_TTL_MS,
     configSignature: configSignatureAfter,
     readOrder
   })
-  pruneRemoteNameListingCache(now)
+  pruneRemoteNameListingCache(Date.now())
 }
 
 async function listUncachedRemoteNames(
@@ -268,11 +268,7 @@ export async function isRemoteListingKnownEmpty(
   }
   const effectiveOptions = effectiveRemoteListingOptions(repoPath, localGitOptions)
   const cached = remoteNameListingCache.get(remoteNameListingCacheKey(repoPath, effectiveOptions))
-  if (
-    cached?.configSignature === undefined ||
-    cached.expiresAt <= Date.now() ||
-    cached.remotes.length > 0
-  ) {
+  if (cached?.configSignature === undefined || cached.remotes.length > 0) {
     return false
   }
   const current = await readEffectiveLocalGitConfigSignature(
@@ -294,11 +290,7 @@ export async function isRemoteListedAbsent(
   }
   const effectiveOptions = effectiveRemoteListingOptions(repoPath, localGitOptions)
   const cached = remoteNameListingCache.get(remoteNameListingCacheKey(repoPath, effectiveOptions))
-  if (
-    cached?.configSignature === undefined ||
-    cached.expiresAt <= Date.now() ||
-    cached.remotes.includes(remoteName)
-  ) {
+  if (cached?.configSignature === undefined || cached.remotes.includes(remoteName)) {
     return false
   }
   const current = await readEffectiveLocalGitConfigSignature(

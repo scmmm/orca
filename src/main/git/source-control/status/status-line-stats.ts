@@ -202,7 +202,7 @@ export async function attachLineStats(
   // One config read serves both passes.
   const configRead =
     (hasStaged || hasUnstaged) && isNumstatReuseEnabled()
-      ? readStampedGitConfig(worktreePath, options)
+      ? readStampedGitConfig(worktreePath, options, { revalidateAgedByStat: true })
       : Promise.resolve(null)
   // Approximates status's rename policy: -M only for areas where status reported a rename.
   const [stagedPass, unstagedPass, untrackedStats] = await Promise.all([
