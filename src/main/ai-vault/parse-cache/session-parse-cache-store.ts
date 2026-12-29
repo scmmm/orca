@@ -13,8 +13,8 @@ import type { SkippedTranscriptRecord } from '../transcripts/session-transcript-
 export const MAX_UNLISTED_ENTRIES = 512
 // Dropping heavy parser state rereads only changed files; persisted session rows survive in cold tier.
 export const MAX_RESUME_ENTRIES = 128
-const IDLE_UNLISTED_ENTRIES = 64
-const IDLE_RESUME_ENTRIES = 32
+const IDLE_UNLISTED_ENTRIES = 256
+const IDLE_RESUME_ENTRIES = 128
 
 export type ChunkSeriesResumeFile = {
   name: string

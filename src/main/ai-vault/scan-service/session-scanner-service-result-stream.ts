@@ -7,29 +7,37 @@ import {
   type AiVaultServiceResultValue
 } from './session-scanner-service-protocol'
 
-// Shorter than the 20s periodic search pass so idle trimming fires reliably between passes.
-const IDLE_MEMORY_TRIM_DELAY_MS = 15_000
+// Exceeds the 20s periodic search pass; pause across unchanged passes and trim once per quiet window.
+const IDLE_MEMORY_TRIM_DELAY_MS = 60_000
 
 export class SessionScannerIdleMemoryTrim {
   private timer: NodeJS.Timeout | null = null
+  private idleSince: number | null = null
+  private trimmed = false
 
   schedule(canTrim: () => boolean): void {
-    if (this.timer) {
+    if (this.trimmed || this.timer) {
       return
     }
+    this.idleSince ??= Date.now()
+    const delayMs = Math.max(0, IDLE_MEMORY_TRIM_DELAY_MS - (Date.now() - this.idleSince))
     this.timer = setTimeout(() => {
       this.timer = null
+      this.idleSince = null
       if (canTrim()) {
+        this.trimmed = true
         void flushSessionParseCachePersist({ canTrim })
       }
-    }, IDLE_MEMORY_TRIM_DELAY_MS)
+    }, delayMs)
     this.timer.unref?.()
   }
 
-  clear(): void {
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = null
+  clear(pauseOnly = false): void {
+    clearTimeout(this.timer ?? undefined)
+    this.timer = null
+    if (!pauseOnly) {
+      this.idleSince = null
+      this.trimmed = false
     }
   }
 }

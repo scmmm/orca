@@ -1,6 +1,7 @@
 import type { AiVaultScanIssue } from '../../../shared/ai-vault/contracts/ai-vault-types'
 import { AI_VAULT_AGENT_SOURCES } from '../../ai-vault/discovery/session-scanner-agent-sources'
 import { normalizedWslHomeDirs } from '../../ai-vault/discovery/session-scanner-roots'
+import type { SessionSearchDirectoryReader } from './session-search-directory-listings'
 import { sessionCandidatesFromDiscoveries } from '../../ai-vault/discovery/session-scanner-candidates'
 import { discoverAiVaultSessionSources } from '../../ai-vault/discovery/session-scanner-source-discovery'
 import type {
@@ -36,6 +37,7 @@ export async function discoverSessionSearchCandidates(
   args: {
     limitPerAgent: number
     statCache?: AiVaultScanOptions['statCache']
+    listings?: SessionSearchDirectoryReader
     signal?: AbortSignal
   }
 ): Promise<SessionSearchDiscovery> {
@@ -44,7 +46,8 @@ export async function discoverSessionSearchCandidates(
   const discoveries = await discoverAiVaultSessionSources({
     options,
     limitPerAgent: args.limitPerAgent,
-    issues
+    issues,
+    wslTarget: args.listings
   })
   const candidates = await sessionCandidatesFromDiscoveries(discoveries, options)
   return { candidates, discoveries, issues }

@@ -63,16 +63,20 @@ const pending = new Set<number>()
 const titleIndex = new Map<string, CachedAiVaultSessionTitle>()
 let titleIndexGeneration = 0
 const invalidatedPaths = new Set<string>()
+let settledSearchKey: string | null = ''
 const idleTrim = new SessionScannerIdleMemoryTrim()
 const canTrimIdleMemory = (): boolean =>
-  !shuttingDown && controllers.size === 0 && sessionSearch.isIdle
+  !shuttingDown && controllers.size === 0 && settledSearchKey !== null && sessionSearch.isIdle
 const sessionSearch = new SessionScannerServiceSearch(
   requestSessionSearchRoots,
   ({ idle, status, epoch }) => {
     send({ type: 'searchState', idle, status, epoch })
-    if (!idle) {
-      idleTrim.clear()
-      return
+    const key = idle ? `${epoch}:${status.generation}` : null
+    if ((key !== null && key !== settledSearchKey) || !idle) {
+      idleTrim.clear(key === null)
+    }
+    if (key !== null || sessionSearch.isIdle) {
+      settledSearchKey = key
     }
     if (canTrimIdleMemory()) {
       idleTrim.schedule(canTrimIdleMemory)
@@ -257,6 +261,7 @@ process.on('message', (raw: AiVaultServiceParentMessage) => {
       }
     }
     if (raw.sessionSearch) {
+      settledSearchKey = raw.sessionSearch.settings.enabled ? null : ''
       sessionSearch.apply(raw.sessionSearch)
     }
     send({ type: 'ready', protocol: AI_VAULT_SERVICE_PROTOCOL_VERSION, pid: process.pid })
@@ -292,6 +297,7 @@ process.on('message', (raw: AiVaultServiceParentMessage) => {
     return
   }
   if (raw?.type === 'sessionSearch') {
+    settledSearchKey = raw.init.settings.enabled ? null : ''
     sessionSearch.apply(raw.init)
     return
   }

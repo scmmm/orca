@@ -1,5 +1,6 @@
 import { isDefinitiveAbsence } from '#shared/errors/definitive-filesystem-absence'
 import { errorMessage } from '#shared/errors/error-message'
+import type { WslHomePresence } from '../../ai-vault/discovery/session-path-absence'
 import {
   wslGatedLstat,
   wslGatedReaddir
@@ -17,6 +18,7 @@ export type SessionSearchDirectoryReader = {
   /** Listed spellings equal to `name` ignoring case; empty until namesIn has listed `directory`. */
   caseVariantsIn(directory: string, name: string): readonly string[]
   entryExists(path: string, signal?: AbortSignal): Promise<SessionSearchEntryLookup>
+  wslPresence?: WslHomePresence | null
 }
 
 /** Reuse per-pass directory verdicts so retirement rows share consistent evidence. */
@@ -24,13 +26,14 @@ export class SessionSearchDirectoryListings implements SessionSearchDirectoryRea
   private readonly listings = new Map<string, SessionSearchDirectoryListing>()
   // Folded once per directory so case-variant checks stay O(1) per row.
   private readonly foldedNames = new Map<string, ReadonlyMap<string, readonly string[]>>()
+  wslPresence: WslHomePresence | null = null
 
   async namesIn(directory: string, signal?: AbortSignal): Promise<SessionSearchDirectoryListing> {
     const cached = this.listings.get(directory)
     if (cached) {
       return cached
     }
-    const listing = await readDirectory(directory, signal)
+    const listing = this.wslPresence?.(directory) ?? (await readDirectory(directory, signal))
     this.listings.set(directory, listing)
     return listing
   }

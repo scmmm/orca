@@ -61,7 +61,7 @@ function startPreparation(key: string, distro: string, entry: WslPreparationEntr
         startPreparation(key, distro, entry)
         return
       }
-      entry.expires = Date.now() + 30_000
+      entry.expires = Date.now() + 10 * 60_000
       entry.value = runtime
     },
     (error: unknown) => {

@@ -1,4 +1,4 @@
-import { delimiter } from 'node:path'
+import { delimiter, join } from 'node:path'
 import type {
   AiVaultAgent,
   AiVaultScanIssue
@@ -16,7 +16,9 @@ import {
 } from '../scanners/orca-journal/session-scanner-orca-journal-sources'
 import { AI_VAULT_AGENT_SOURCES } from './session-scanner-agent-sources'
 import type { AiVaultAgentSource } from './ai-vault-agent-source'
+import { probeWslHomePresence, type WslHomePresence } from './session-path-absence'
 import { normalizedWslHomeDirs, realDirAliases } from './session-scanner-roots'
+import { recordSessionScanIssue, scanIssueTextFromError } from '../parsing/session-scan-issues'
 import { configureOpenCodeWslReaders } from '../scanners/opencode/reader-transport/session-scanner-opencode-wsl-client'
 import { scopeOnlyScan, scopeWalksAgentFiles } from '../scope/session-scope-cwd'
 import type { AiVaultScanOptions, SessionFileDiscovery } from '../session-scanner-types'
@@ -30,29 +32,38 @@ export async function discoverAiVaultSessionSources(args: {
   issues: AiVaultScanIssue[]
   unlimitedIndex?: UnlimitedSessionIndex
   excludeArchivedClaude?: boolean
+  wslTarget?: { wslPresence?: WslHomePresence | null }
 }): Promise<SessionFileDiscovery[]> {
   const { options, limitPerAgent, issues, unlimitedIndex } = args
   if (options.wslOpenCodeReaders) {
     configureOpenCodeWslReaders(options.wslOpenCodeReaders)
   }
   const wslHomeDirs = normalizedWslHomeDirs(options.wslHomeDirs)
+  const wslPresence = wslHomeDirs.length
+    ? await probeWslHomePresence(wslHomeDirs, options.signal)
+    : null
+  if (args.wslTarget) {
+    args.wslTarget.wslPresence = wslPresence
+  }
+  const wslFor = (rel: string): string[] =>
+    wslPresence ? wslHomeDirs.filter((h) => !wslPresence(join(h, rel))) : wslHomeDirs
 
   const preparedJournalPromise = prepareOrcaJournalDiscovery(options)
 
   const [custom, agents, preparedJournal] = await Promise.all([
     Promise.all([
-      ...opencodeDiscoveries(options, wslHomeDirs, limitPerAgent, issues),
-      ...zcodeDiscoveries(options, wslHomeDirs, limitPerAgent, issues),
-      ...hermesDiscoveries(options, wslHomeDirs, limitPerAgent, issues),
-      ...devinDatabaseDiscoveries(options, wslHomeDirs, limitPerAgent, issues),
+      ...opencodeDiscoveries(options, wslFor('.local/share/opencode'), limitPerAgent, issues),
+      ...zcodeDiscoveries(options, wslFor('.zcode'), limitPerAgent, issues),
+      ...hermesDiscoveries(options, wslFor('.hermes'), limitPerAgent, issues),
+      ...devinDatabaseDiscoveries(options, wslFor('.local/share/devin'), limitPerAgent, issues),
       ...antigravityDiscoveries(
         options,
-        wslHomeDirs,
+        wslFor('.gemini'),
         limitPerAgent,
         issues,
         preparedJournalPromise
       ),
-      ...cursorAcpDiscoveries(options, wslHomeDirs, limitPerAgent, issues)
+      ...cursorAcpDiscoveries(options, wslFor('.cursor'), limitPerAgent, issues)
     ]),
     Promise.all(
       Object.entries(AI_VAULT_AGENT_SOURCES).flatMap(([agent, source]) =>
@@ -66,7 +77,8 @@ export async function discoverAiVaultSessionSources(args: {
                 limitPerAgent,
                 issues,
                 args.excludeArchivedClaude === true,
-                unlimitedIndex
+                unlimitedIndex,
+                wslPresence
               )
             ]
           : []
@@ -96,7 +108,8 @@ async function agentDiscoveries(
   limit: number,
   issues: AiVaultScanIssue[],
   excludeArchivedClaude: boolean,
-  unlimitedIndex?: UnlimitedSessionIndex
+  unlimitedIndex?: UnlimitedSessionIndex,
+  wslPresence?: WslHomePresence | null
 ): Promise<SessionFileDiscovery[]> {
   const declaredRootDirs = source.rootDirs(options, wslHomeDirs)
   const aliases = source.dedupeRealRootDirs ? await realDirAliases(declaredRootDirs) : null
@@ -112,6 +125,15 @@ async function agentDiscoveries(
   // Shared by every root, so a live copy in one outweighs an archived copy in another.
   const archives = agent === 'claude' && excludeArchivedClaude ? claudeArchiveFilter() : undefined
   const discover = async (rootDir: string): Promise<SessionFileDiscovery> => {
+    const aliasRootDirs = aliases?.get(rootDir)
+    const skipped = wslPresence?.(rootDir)
+    if (skipped && !skipped.listed) {
+      if (skipped.refusal) {
+        const text = scanIssueTextFromError(skipped.refusal)
+        recordSessionScanIssue(issues, { agent, path: rootDir, ...text })
+      }
+      return { agent, rootDir, files: [], ...(aliasRootDirs?.length ? { aliasRootDirs } : {}) }
+    }
     // WSL roots keep the whole listing (a refused distro drops every file it gave), as do Pi and OMP,
     // whose shared roots are deduplicated across both listings. Codex with several homes keeps a
     // compact listing so copies of one rollout are chosen as one candidate.
@@ -138,7 +160,6 @@ async function agentDiscoveries(
       statCache: options.statCache,
       signal: options.signal
     })
-    const aliasRootDirs = aliases?.get(rootDir)
     return aliasRootDirs?.length ? { ...discovery, aliasRootDirs } : discovery
   }
   if (source.mergeRootDiscoveries) {
