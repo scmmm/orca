@@ -17,6 +17,7 @@ import { ensureCommandReceiptsTable } from '../writing/command-receipt-schema'
 import { ensureAgentSessionAttachmentClaimTables } from '../../agent-session-attachments/agent-session-attachment-claims'
 
 export const JOURNAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024
+export const JOURNAL_IDLE_TRUNCATE_BYTES = 16 * 1024 * 1024
 const JOURNAL_SYNCHRONOUS = 'NORMAL'
 
 export type OpenJournalDatabase = {

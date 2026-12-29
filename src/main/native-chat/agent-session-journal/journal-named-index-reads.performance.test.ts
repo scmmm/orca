@@ -1,8 +1,14 @@
 // #83551: Orca reads the background tasks of each open Claude chat at a restart, and the automation
 // results when it hands over a person's message. The journal keeps no table statistics, so without a
 // named index SQLite opened nearly every row of a long chat to find a few.
-import type Database from '../../sqlite/sync-database'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import Database from '../../sqlite/sync-database'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { readOrcaJournalDiscoveryRows } from '../../ai-vault/scanners/orca-journal/session-scanner-orca-journal-sqlite-dispatch'
+import { buildJournalDeferredIndexes } from './database/journal-deferred-indexes'
+import { openJournalDomainDatabase } from './database/journal-domain-database'
 import { agentJournalSubmissionKey } from '#shared/agent-session/journal/agent-session-journal-item-key'
 import {
   PREVIEW_PREFIX,
@@ -386,4 +392,42 @@ it('uses journal_items_user_message without a point and matches public context e
     readJournalDomainBotMemorySources(staleScope, afterReplace).places.map((p) => p.place)
   ).toEqual(['Slack, Alice', 'Slack, Carol'])
   expect(staleScope.work.rows).toBe(2)
+})
+
+// #65969 / #54579: AI Vault's orcaJournalDiscover probes every chat for a post-/clear root user or
+// assistant message; without the deferred partial index it walks all visible tool/turn rows.
+it('proves post-clear visible messages for orcaJournalDiscover via the deferred partial index', () => {
+  const root = mkdtempSync(join(tmpdir(), 'journal-discover-plan-'))
+  try {
+    const dbPath = join(root, 'agent-session-domain.db')
+    const { db: domainDb } = openJournalDomainDatabase(dbPath)
+    try {
+      domainDb.exec('DROP INDEX IF EXISTS journal_items_visible_message_sequence')
+      expect(buildJournalDeferredIndexes(domainDb)).toBe(true)
+    } finally {
+      domainDb.close()
+    }
+    const prepare = vi.spyOn(Database.prototype, 'prepare')
+    readOrcaJournalDiscoveryRows({ dbPath })
+    const queries = prepare.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.includes('journal_chat_state') && sql.includes('context_clear'))
+    prepare.mockRestore()
+    expect(queries).toHaveLength(1)
+    const reader = new Database(dbPath, { readonly: true })
+    try {
+      const plan = reader
+        .prepare(`EXPLAIN QUERY PLAN ${queries[0]}`)
+        .all('', 256)
+        .map((row) => String(row.detail))
+        .join('\n')
+      expect(plan).toContain(
+        'journal_items_visible_message_sequence (session_id=? AND epoch=? AND sequence>?)'
+      )
+    } finally {
+      reader.close()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

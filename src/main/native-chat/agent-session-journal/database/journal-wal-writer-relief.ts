@@ -8,7 +8,7 @@ export type JournalWalWriterRelief = {
   checkpoint(): void
   /** TRUNCATE that never waits on readers; with every frame copied it only shortens the file. */
   truncate(): void
-  oversized(): boolean
+  oversized(limitBytes?: number): boolean
 }
 
 /** Only the SQL writer thread may build this, so its synchronous SQLite and file calls stay off main. */
@@ -34,9 +34,9 @@ export function journalWalWriterRelief(
         writer.pragma(`busy_timeout = ${timeout}`)
       }
     },
-    oversized: () => {
+    oversized: (limitBytes = JOURNAL_SIZE_LIMIT_BYTES) => {
       try {
-        return statSync(`${filename}-wal`).size > JOURNAL_SIZE_LIMIT_BYTES
+        return statSync(`${filename}-wal`).size > limitBytes
       } catch {
         return false
       }

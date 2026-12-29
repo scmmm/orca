@@ -2,15 +2,18 @@ import type Database from '../../../sqlite/sync-database'
 import type { WorkerRequestTransport } from '../../../worker-threads/worker-thread-transport'
 import {
   JOURNAL_CHECKPOINT_FRAMES,
+  JOURNAL_CHECKPOINT_IDLE_TEARDOWN_MS,
   JournalCheckpointWorkerController,
   journalCheckpointWarning,
   journalWalNeedsCheckpoint
 } from './journal-checkpoint-worker-thread'
+import { JOURNAL_IDLE_TRUNCATE_BYTES } from './journal-database'
 import type { JournalWalWriterRelief } from './journal-wal-writer-relief'
 
 // SQLite's default while no worker is answering; a higher backstop while the worker handles checkpoints.
 const WRITER_ALONE_FRAMES = 1000
 const WRITER_BACKSTOP_FRAMES = 10_000
+const IDLE_TRUNCATE_MAX_DELAY_MS = 60_000
 
 /** The writer measures and truncates oversized WALs; a worker thread runs PASSIVE checkpoints beside it. */
 export class JournalCheckpointOwner {
@@ -23,6 +26,7 @@ export class JournalCheckpointOwner {
   private checkpointed = 0
   private unknown = true
   private frames: ReturnType<Database.Database['prepare']> | undefined
+  private idleTruncateTimer: ReturnType<typeof setTimeout> | undefined
   private readonly warn = journalCheckpointWarning()
   private closePromise: Promise<void> | undefined
 
@@ -53,7 +57,9 @@ export class JournalCheckpointOwner {
           return false
         }
         this.measure()
-        return !this.needsCheckpoint()
+        const tail =
+          this.log > this.checkpointed && options.relief?.oversized(JOURNAL_IDLE_TRUNCATE_BYTES)
+        return !this.needsCheckpoint() && !tail
       },
       onChecked: () => {
         this.syncWriterCheckpoints()
@@ -65,6 +71,8 @@ export class JournalCheckpointOwner {
         ) {
           this.measure()
           this.truncateIfOversized()
+        } else if (!this.idleTruncateTimer) {
+          this.scheduleIdleTruncate()
         }
       }
     })
@@ -84,6 +92,7 @@ export class JournalCheckpointOwner {
       if (this.needsCheckpoint()) {
         this.workers.spawn()
       }
+      this.scheduleIdleTruncate()
     } catch (error) {
       this.stopped = true
       this.warn(error)
@@ -105,6 +114,7 @@ export class JournalCheckpointOwner {
       this.workers.ask(false)
     }
     this.truncateIfOversized()
+    this.scheduleIdleTruncate()
     this.syncWriterCheckpoints()
   }
 
@@ -144,15 +154,15 @@ export class JournalCheckpointOwner {
     )
   }
 
-  private truncateIfOversized(): void {
+  private truncateIfOversized(limitBytes?: number, maxBehind = JOURNAL_CHECKPOINT_FRAMES): void {
     if (this.stopped || this.closing || this.writer.isTransaction) {
       return
     }
     const { relief } = this.options
     if (
-      !relief?.oversized() ||
+      !relief?.oversized(limitBytes) ||
       this.unknown ||
-      this.log - this.checkpointed > JOURNAL_CHECKPOINT_FRAMES
+      this.log - this.checkpointed > maxBehind
     ) {
       return
     }
@@ -183,9 +193,41 @@ export class JournalCheckpointOwner {
     }
   }
 
+  private scheduleIdleTruncate(
+    delayMs = this.options.idleTeardownMs ?? JOURNAL_CHECKPOINT_IDLE_TEARDOWN_MS
+  ): void {
+    clearTimeout(this.idleTruncateTimer)
+    this.idleTruncateTimer = undefined
+    const { relief } = this.options
+    if (this.stopped || this.closing || !relief) {
+      return
+    }
+    this.idleTruncateTimer = setTimeout(() => {
+      this.idleTruncateTimer = undefined
+      if (this.stopped || this.closing || !relief.oversized(JOURNAL_IDLE_TRUNCATE_BYTES)) {
+        return
+      }
+      if (!this.writer.isTransaction) {
+        this.writer.withoutActivityTracking(() => {
+          this.measure()
+          if (!this.unknown && this.log > this.checkpointed) {
+            this.workers.ask(true)
+          } else {
+            this.truncateIfOversized(JOURNAL_IDLE_TRUNCATE_BYTES, 0)
+          }
+        })
+      }
+      if (relief.oversized(JOURNAL_IDLE_TRUNCATE_BYTES)) {
+        this.scheduleIdleTruncate(Math.min(delayMs * 2, IDLE_TRUNCATE_MAX_DELAY_MS))
+      }
+    }, delayMs)
+    this.idleTruncateTimer.unref()
+  }
+
   private async finishClose(): Promise<void> {
     this.closing = true
     this.stopped = true
+    clearTimeout(this.idleTruncateTimer)
     await this.workers.close()
   }
 }
