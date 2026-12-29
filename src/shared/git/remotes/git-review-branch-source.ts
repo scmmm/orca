@@ -3,7 +3,6 @@ import {
   type GitConfigSnapshot
 } from '../commands/git-config-snapshot-runner'
 import { gitRefTargetsBranchOnRemote } from './git-remote-branch-name'
-import { parseGitRemoteVerboseLine } from './git-remote-url-index'
 
 export type GitReviewBranchSource = {
   remoteName: string
@@ -85,26 +84,8 @@ export async function createGitReviewBranchSourceResolver(
   runGit: GitExec
 ): Promise<GitReviewBranchSourceResolver> {
   const config = await readGitConfigSnapshot(runGit)
-  const { stdout } = await runGit(['remote', '-v'])
-  const remotes = new Map<string, { fetch: string[]; push: string[] }>()
-  for (const line of stdout.split(/\r?\n/)) {
-    const entry = parseGitRemoteVerboseLine(line)
-    if (!entry) {
-      continue
-    }
-    const urls = remotes.get(entry.name) ?? { fetch: [], push: [] }
-    urls[entry.direction].push(entry.url)
-    remotes.set(entry.name, urls)
-  }
+  const { remotes, remoteIdentities } = remotesFromConfig(config)
   const get = (key: string): string | undefined => config.get(key)?.at(-1)?.trim() || undefined
-  const remoteIdentities = new Map<string, string>()
-  for (const [name, urls] of remotes) {
-    for (const url of [...urls.fetch, ...(config.get(`remote.${name}.url`) ?? [])]) {
-      if (!remoteIdentities.has(url)) {
-        remoteIdentities.set(url, name)
-      }
-    }
-  }
   const normalizeRemote = (remote: string): string =>
     remote === '.' ? remote : (remoteIdentities.get(remote) ?? remote)
   const expandedUrls = new Map<string, string[]>()
@@ -258,22 +239,68 @@ function checkedOutPullNumber(config: GitConfigSnapshot, branch: string): number
   return Number.isSafeInteger(number) ? number : null
 }
 
-function rewritePushUrl(config: GitConfigSnapshot, url: string): string {
-  for (const suffix of ['.pushinsteadof', '.insteadof']) {
-    let match: { prefix: string; base: string } | undefined
-    for (const [key, values] of config) {
-      if (!key.startsWith('url.') || !key.endsWith(suffix)) {
-        continue
-      }
-      for (const prefix of values) {
-        if (url.startsWith(prefix) && (!match || prefix.length > match.prefix.length)) {
-          match = { prefix, base: key.slice(4, -suffix.length) }
-        }
-      }
+function matchUrlRewrite(
+  config: GitConfigSnapshot,
+  url: string,
+  suffix: '.pushinsteadof' | '.insteadof'
+): string | undefined {
+  let match: { prefix: string; base: string } | undefined
+  for (const [key, values] of config) {
+    if (!key.startsWith('url.') || !key.endsWith(suffix)) {
+      continue
     }
-    if (match) {
-      return match.base + url.slice(match.prefix.length)
+    for (const prefix of values) {
+      if (prefix && url.startsWith(prefix) && (!match || prefix.length > match.prefix.length)) {
+        match = { prefix, base: key.slice(4, -suffix.length) }
+      }
     }
   }
-  return url
+  return match ? match.base + url.slice(match.prefix.length) : undefined
+}
+
+function rewritePushUrl(config: GitConfigSnapshot, url: string): string {
+  return (
+    matchUrlRewrite(config, url, '.pushinsteadof') ??
+    matchUrlRewrite(config, url, '.insteadof') ??
+    url
+  )
+}
+
+function remotesFromConfig(config: GitConfigSnapshot) {
+  const raw = new Map<string, { urls: string[]; pushUrls: string[] }>()
+  for (const [key, values] of config) {
+    const match = /^remote\.(.+)\.(url|pushurl)$/.exec(key)
+    if (!match) {
+      continue
+    }
+    const entry = raw.get(match[1]) ?? { urls: [], pushUrls: [] }
+    const target = match[2] === 'url' ? entry.urls : entry.pushUrls
+    for (const value of values) {
+      if (value) {
+        target.push(value)
+      } else {
+        target.length = 0
+      }
+    }
+    raw.set(match[1], entry)
+  }
+  const remotes = new Map<string, { fetch: string[]; push: string[] }>()
+  const remoteIdentities = new Map<string, string>()
+  const rewriteFetch = (url: string): string => matchUrlRewrite(config, url, '.insteadof') ?? url
+  for (const [name, { urls, pushUrls }] of raw) {
+    if (!urls.length && !pushUrls.length) {
+      continue
+    }
+    const fetch = urls[0] ? [rewriteFetch(urls[0])] : []
+    for (const url of [...fetch, ...urls]) {
+      if (!remoteIdentities.has(url)) {
+        remoteIdentities.set(url, name)
+      }
+    }
+    const push = pushUrls.length
+      ? pushUrls.map(rewriteFetch)
+      : urls.flatMap((url) => matchUrlRewrite(config, url, '.pushinsteadof') ?? [])
+    remotes.set(name, { fetch, push: push.length ? push : urls.map(rewriteFetch) })
+  }
+  return { remotes, remoteIdentities }
 }

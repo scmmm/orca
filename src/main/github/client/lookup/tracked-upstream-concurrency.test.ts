@@ -48,12 +48,7 @@ import {
 const REPO = '/fixture/repo'
 const ORIGIN = 'https://example.invalid/acme/app.git'
 const FORK = 'https://example.invalid/fork/app.git'
-const REMOTES = [
-  `origin\t${ORIGIN} (fetch)`,
-  `origin\t${ORIGIN} (push)`,
-  `fork\t${FORK} (fetch)`,
-  `fork\t${FORK} (push)`
-].join('\n')
+const REMOTE_CONFIG = `remote.origin.url\n${ORIGIN}\0remote.fork.url\n${FORK}\0`
 
 async function flush(): Promise<void> {
   for (let i = 0; i < 25; i += 1) {
@@ -78,9 +73,8 @@ async function answerRefs(upstream: string, cwd = REPO): Promise<void> {
 }
 
 async function answerResolver(pushDefault?: string, cwd = REPO): Promise<void> {
-  const config = pushDefault ? `remote.pushdefault\n${pushDefault}\0` : ''
+  const config = `${REMOTE_CONFIG}${pushDefault ? `remote.pushdefault\n${pushDefault}\0` : ''}`
   ;(await take('config', cwd)).resolve({ stdout: config, stderr: '' })
-  ;(await take('remote', cwd)).resolve({ stdout: REMOTES, stderr: '' })
 }
 
 async function releaseSignature(
@@ -196,10 +190,26 @@ describe('tracked upstream snapshot concurrency', () => {
     expect(trackedUpstreamSnapshotCache.size).toBe(0)
     await answerRefs('refs/remotes/fork/fork-feature', repo)
     await expect(lookup).resolves.toEqual({ remoteName: 'fork', branchName: 'fork-feature' })
-    expect([...trackedUpstreamSnapshotCache.keys()]).toEqual([`wsl:ubuntu\0${repo}`])
+    expect([...trackedUpstreamSnapshotCache.keys()]).toEqual(['wsl:ubuntu\0c:/fixture/repo'])
     expect(
-      trackedUpstreamSnapshotCache.get(`wsl:ubuntu\0${repo}`)?.gitConfigSignature
+      trackedUpstreamSnapshotCache.get('wsl:ubuntu\0c:/fixture/repo')?.gitConfigSignature
     ).toBeUndefined()
+  })
+
+  it('reuses cached upstream refs across Windows path spellings when upgrading to review sources', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    const lookupUpstream = getTrackedUpstreamBranch('C:\\Fixture\\Repo\\', 'feature')
+    await answerRefs('refs/remotes/origin/feature', 'C:\\Fixture\\Repo\\')
+    await expect(lookupUpstream).resolves.toEqual({ remoteName: 'origin', branchName: 'feature' })
+
+    const lookupReview = getReviewBranchSource('c:/fixture/repo', 'feature')
+    await answerResolver(undefined, 'c:/fixture/repo')
+    await expect(lookupReview).resolves.toEqual({
+      remoteName: 'origin',
+      urls: [ORIGIN],
+      branchName: 'feature',
+      pushBranchName: null
+    })
   })
 
   it('lets a forced lookup bypass an in-flight probe without the old probe publishing', async () => {

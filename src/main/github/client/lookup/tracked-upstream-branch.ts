@@ -200,7 +200,8 @@ async function lookupTrackedUpstreamSnapshot(
     connectionId,
     localGitOptions,
     includeReviewSources ? branchName : undefined,
-    route
+    route,
+    force ? undefined : trackedUpstreamSnapshotCache.get(cacheKey)
   )
   trackedUpstreamSnapshotInFlight.set(cacheKey, probe)
   let result: TrackedUpstreamSnapshotProbeResult

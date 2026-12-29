@@ -10,11 +10,13 @@ import { getConnectionExecutionHostId } from '#shared/execution-host/execution-h
 import { withRepositoryGitCause } from '../../../git/repository-git-cause'
 import {
   TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS,
+  TRACKED_UPSTREAM_UNSIGNED_SNAPSHOT_CACHE_TTL_MS,
   getTrackedUpstreamRoute,
   parseRawTrackedUpstreamBranches,
   readTrackedUpstreamConfigSignature,
   type TrackedUpstreamBranch,
   type TrackedUpstreamRoute,
+  type TrackedUpstreamSnapshot,
   type TrackedUpstreamSnapshotProbeResult
 } from './tracked-upstream-cache'
 
@@ -38,7 +40,8 @@ export async function probeTrackedUpstreamSnapshot(
   connectionId?: string | null,
   localGitOptions: TrackedUpstreamLocalGitOptions = {},
   reviewBranchName?: string,
-  route: TrackedUpstreamRoute = getTrackedUpstreamRoute(repoPath, connectionId, localGitOptions)
+  route: TrackedUpstreamRoute = getTrackedUpstreamRoute(repoPath, connectionId, localGitOptions),
+  cachedSnapshot?: TrackedUpstreamSnapshot
 ): Promise<TrackedUpstreamSnapshotProbeResult> {
   let routeChanged = false
   const observeGitRuntime = (runsIn: string): void => {
@@ -59,11 +62,18 @@ export async function probeTrackedUpstreamSnapshot(
     observeGitRuntime,
     ...(process.platform === 'win32' ? { canStart: () => !routeChanged } : {})
   }
-  let { probeFailed, rawUpstreamsByBranchName } = await probeRawTrackedUpstreamBranches(
-    repoPath,
-    connectionId,
-    gitOptions
-  )
+  const cachedRefs =
+    reviewBranchName &&
+    startingGitConfigSignature &&
+    cachedSnapshot &&
+    cachedSnapshot.expiresAt > Date.now() &&
+    cachedSnapshot.gitConfigSignature === startingGitConfigSignature &&
+    cachedSnapshot.rawUpstreamsByBranchName?.has(reviewBranchName)
+      ? cachedSnapshot.rawUpstreamsByBranchName
+      : undefined
+  let { probeFailed, rawUpstreamsByBranchName } = cachedRefs
+    ? { probeFailed: false, rawUpstreamsByBranchName: new Map(cachedRefs) }
+    : await probeRawTrackedUpstreamBranches(repoPath, connectionId, gitOptions)
   let reviewSourceResolver: GitReviewBranchSourceResolver | undefined
   if (reviewBranchName && !probeFailed && !routeChanged) {
     try {
@@ -92,14 +102,19 @@ export async function probeTrackedUpstreamSnapshot(
     : undefined
   const torn = startingGitConfigSignature !== endingGitConfigSignature
   const coherent = routeIsCurrent() && !torn
+  const gitConfigSignature = !torn ? endingGitConfigSignature : undefined
   return {
     // Joined callers and the published entry share the deadline from probe completion.
-    expiresAt: Date.now() + TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS,
+    expiresAt:
+      Date.now() +
+      (gitConfigSignature
+        ? TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS
+        : TRACKED_UPSTREAM_UNSIGNED_SNAPSHOT_CACHE_TTL_MS),
     // Do not cache failed or incoherent snapshots; later lookups must be able to retry.
     cacheable: coherent && !probeFailed,
     coherent,
     probeFailed,
-    ...(!torn && endingGitConfigSignature ? { gitConfigSignature: endingGitConfigSignature } : {}),
+    ...(gitConfigSignature ? { gitConfigSignature } : {}),
     upstreamsByBranchName: EMPTY_UPSTREAMS_MAP,
     rawUpstreamsByBranchName,
     ...(reviewSourceResolver ? { reviewSourceResolver } : {})

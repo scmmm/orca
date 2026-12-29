@@ -101,7 +101,35 @@ describe('tracked upstream lookups follow each linked worktree’s effective con
     expect(gitCalls).toEqual([])
     const changed = await getReviewBranchSource(worktreePath, 'feature')
     expect(changed.remoteName).toBe('origin')
-    expect(callsIn(worktreePath)).toHaveLength(3)
+    expect(callsIn(worktreePath)).toHaveLength(2)
+  })
+
+  it('applies insteadOf to fetch URLs and pushInsteadOf to push URLs from config', async () => {
+    const { repoPath } = fixture
+    fixtureGit(
+      repoPath,
+      'config',
+      'url.https://mirror.invalid/.insteadOf',
+      'https://example.invalid/'
+    )
+    fixtureGit(
+      repoPath,
+      'config',
+      'url.ssh://git@push.invalid/.pushInsteadOf',
+      'https://example.invalid/'
+    )
+    fixtureGit(repoPath, 'config', 'branch.feature.pushRemote', 'origin')
+    fixtureGit(repoPath, 'config', 'branch.feature.merge', 'refs/pull/42/head')
+    await expect(getReviewBranchSource(repoPath, 'feature')).resolves.toEqual({
+      remoteName: 'origin',
+      urls: ['ssh://git@push.invalid/acme/app.git'],
+      branchName: 'feature',
+      trackedPullRequest: {
+        number: 42,
+        remoteName: 'origin',
+        urls: ['https://mirror.invalid/acme/app.git']
+      }
+    })
   })
 
   it.each([

@@ -4,13 +4,15 @@ import type { GitHubRepositoryIdentity as OwnerRepo } from '#shared/github/repos
 import { readLocalGitConfigSignature } from '../../repositories/local-git-config-signature'
 import { githubRepoIdentityKey } from '#shared/github/repositories/repository-identity-key'
 import { predictLocalGitRunsIn } from '../../../git/command-runner/host-routing/git-runs-in'
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import { stripWin32LongPathPrefix } from '#shared/file-access/windows-path-access'
 export type TrackedUpstreamBranch = {
   remoteName: string
   branchName: string
 }
 
-export const TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS = 30_000
+export const TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS = 5 * 60_000
+export const TRACKED_UPSTREAM_UNSIGNED_SNAPSHOT_CACHE_TTL_MS = 30_000
 
 // Keyed per worktree route: linked worktrees can differ in effective config (config.worktree, onbranch includes).
 export const TRACKED_UPSTREAM_SNAPSHOT_CACHE_MAX_ENTRIES = 512
@@ -154,12 +156,14 @@ export function getTrackedUpstreamRoute(
   connectionId?: string | null,
   localGitOptions: { wslDistro?: string } = {}
 ): TrackedUpstreamRoute {
+  const localPath =
+    !connectionId && process.platform === 'win32' ? stripWin32LongPathPrefix(repoPath) : repoPath
   const runsIn = connectionId
     ? `ssh:${connectionId}`
-    : predictLocalGitRunsIn(repoPath, localGitOptions.wslDistro)
-  const unc = process.platform === 'win32' && /^[\\/]{2}/.test(stripWin32LongPathPrefix(repoPath))
+    : predictLocalGitRunsIn(localPath, localGitOptions.wslDistro)
+  const unc = !connectionId && process.platform === 'win32' && /^[\\/]{2}/.test(localPath)
   return {
-    cacheKey: [runsIn, repoPath].join('\0'),
+    cacheKey: [runsIn, normalizeRuntimePathForComparison(localPath)].join('\0'),
     runsIn,
     signed: runsIn === 'host' && !unc
   }
