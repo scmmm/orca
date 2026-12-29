@@ -15,6 +15,7 @@ import {
   isWindowsProcessStartTimeAvailable,
   readWindowsProcessCreationTime,
   readWindowsProcessIdentityTableFresh,
+  windowsProcessTreeAddon,
   type WindowsProcessIdentityRow
 } from '../../../windows/windows-process-table'
 import {
@@ -34,7 +35,8 @@ vi.mock('../../../pty/process-retirement/orca-chromium-process-pids', () => ({
 vi.mock('../../../windows/windows-process-table', () => ({
   isWindowsProcessStartTimeAvailable: vi.fn(() => false),
   readWindowsProcessCreationTime: vi.fn((): number | null => null),
-  readWindowsProcessIdentityTableFresh: vi.fn(async (): Promise<WindowsProcessIdentityRow[]> => [])
+  readWindowsProcessIdentityTableFresh: vi.fn(async (): Promise<WindowsProcessIdentityRow[]> => []),
+  windowsProcessTreeAddon: vi.fn(() => null)
 }))
 // The process worker's entry is build output absent from src/; a worker-hosted taskkill is faked per test.
 vi.mock(
@@ -56,6 +58,7 @@ afterEach(() => {
   vi.mocked(isWindowsProcessStartTimeAvailable).mockImplementation(() => false)
   vi.mocked(readWindowsProcessCreationTime).mockImplementation(() => null)
   vi.mocked(readWindowsProcessIdentityTableFresh).mockImplementation(async () => [])
+  vi.mocked(windowsProcessTreeAddon).mockImplementation(() => null)
   root?.kill('SIGKILL')
   root = null
 })
@@ -321,4 +324,65 @@ it('keeps an abandoned writer fenced while a child of its exited root still runs
   childRuns = false
   await vi.advanceTimersByTimeAsync(30_000)
   expect(terminated()).toBe(true)
+})
+
+it('ends an early-stopped Windows command tree in-process through endWindowsProcessTree without taskkill', async () => {
+  const realRoot = await startRoot()
+  const descendant = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], {
+    stdio: 'ignore'
+  })
+  await once(descendant, 'spawn')
+  const rootPid = realRoot.pid!
+  const descendantPid = descendant.pid!
+  const alive = new Map<number, { ppid: number; creationTimeMs: number }>([
+    [rootPid, { ppid: process.pid, creationTimeMs: BOUND_ROOT_CREATED_MS }],
+    [descendantPid, { ppid: rootPid, creationTimeMs: BOUND_ROOT_CREATED_MS + 5 }]
+  ])
+
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  vi.mocked(isWindowsProcessStartTimeAvailable).mockReturnValue(true)
+  vi.mocked(readWindowsProcessCreationTime).mockImplementation(
+    (pid) => alive.get(pid)?.creationTimeMs ?? null
+  )
+  vi.mocked(readWindowsProcessIdentityTableFresh).mockImplementation(async () =>
+    [...alive.entries()].map(([pid, { ppid, creationTimeMs }]) => ({
+      pid,
+      ppid,
+      name: 'git.exe',
+      creationTimeMs
+    }))
+  )
+  vi.mocked(windowsProcessTreeAddon).mockReturnValue({
+    terminateProcessByIdentity: (pid, creationTimeMs) => {
+      if (alive.get(pid)?.creationTimeMs !== creationTimeMs) {
+        return false
+      }
+      alive.delete(pid)
+      process.kill(pid, 'SIGKILL')
+      return true
+    }
+  })
+  vi.mocked(canSpawnOnWorkerThread).mockReturnValue(true)
+  vi.mocked(spawnProcessOnWorkerThread).mockImplementation(() => {
+    throw new Error('taskkill fallback must not run when native tree termination succeeds')
+  })
+
+  try {
+    const workerChild = new WorkerThreadChildProcess(44, () => true)
+    workerChild.receive({
+      type: 'spawn',
+      id: 44,
+      pid: rootPid,
+      creationTimeMs: BOUND_ROOT_CREATED_MS
+    })
+    const exits = Promise.all([once(realRoot, 'exit'), once(descendant, 'exit')])
+    await killSpawnedCommandTree(workerChild)
+    await exits
+    expect(realRoot.exitCode !== null || realRoot.signalCode !== null).toBe(true)
+    expect(descendant.exitCode !== null || descendant.signalCode !== null).toBe(true)
+  } finally {
+    vi.mocked(canSpawnOnWorkerThread).mockImplementation(() => false)
+    vi.mocked(spawnProcessOnWorkerThread).mockReset()
+    descendant.kill('SIGKILL')
+  }
 })

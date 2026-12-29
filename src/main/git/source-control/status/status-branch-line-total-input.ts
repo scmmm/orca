@@ -1,3 +1,4 @@
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import type { GitStatusEntry, GitBranchLineTotal } from '#shared/git/status/git-status-types'
 import {
   computeGitBranchLineTotal,
@@ -30,7 +31,7 @@ export function createBranchLineTotalInput(
     mergeBase,
     compute: () =>
       computeGitBranchLineTotal({
-        worktreePath,
+        worktreePath: normalizeRuntimePathForComparison(worktreePath),
         // Direct file reads need Node's path spelling.
         filesystemWorktreePath: resolveWorktreeFilesystemPath(worktreePath, options),
         // Identical paths can name different filesystems in different WSL distros.
@@ -53,8 +54,9 @@ export function createBranchLineTotalInput(
 
 /** True for a status key (line-stats or read lease) of `worktreePath` under any execution host. */
 export function isStatusKeyForWorktreePath(key: string, worktreePath: string): boolean {
+  const normalizedPath = normalizeRuntimePathForComparison(worktreePath)
   const scoped = key.slice(key.indexOf('\0') + 1)
-  return scoped === worktreePath || scoped.startsWith(`${worktreePath}\0`)
+  return scoped === normalizedPath || scoped.startsWith(`${normalizedPath}\0`)
 }
 
 export function getStatusLineStatsCacheKey(
@@ -62,5 +64,5 @@ export function getStatusLineStatsCacheKey(
   options: GitRuntimeOptions = {}
 ): string {
   // Scope filesystem stats to Git's execution host, including the WSL distro.
-  return `${options.wslDistro ?? 'native'}\0${worktreePath}`
+  return `${options.wslDistro ?? 'native'}\0${normalizeRuntimePathForComparison(worktreePath)}`
 }

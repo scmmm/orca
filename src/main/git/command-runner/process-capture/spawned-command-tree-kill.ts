@@ -6,6 +6,7 @@ import {
 } from '@orca/process-host/windows-tree-kill'
 import { endAbandonedWorkerGroup } from './abandoned-worker-group-termination'
 import { abandonedRootEndCheck } from './windows-abandoned-root-retirement'
+import { endWindowsProcessTree } from '../../../windows/windows-process-tree-end'
 import {
   admitTreeKillPid,
   bindWorkerRootCreationTime,
@@ -63,8 +64,8 @@ export function killAbandonedWorkerChildTree(
   if (!processIsLive(pid) || !matchesBoundWindowsIdentity(pid, target.creationTimeMs)) {
     return Promise.resolve(false)
   }
-  const kill = batchTaskkill([target], canSpawnOnWorkerThread()).then(
-    (outcome) => outcome === 'ended'
+  const kill = endWindowsProcessTree(pid, () =>
+    batchTaskkill([target], canSpawnOnWorkerThread()).then((outcome) => outcome === 'ended')
   )
   if (child instanceof WorkerThreadChildProcess) {
     workerTreeKills.set(child, { wait: kill.then(() => {}), settled: kill })
@@ -166,8 +167,43 @@ function startTreeKill(child: StoppedCommandChild): TreeKillHandle {
     child.kill()
     return settledTreeKill(false)
   }
-  // Await Windows tree cleanup so shim/WSL descendants cannot outlive their probe.
-  return runTaskkill([{ pid, creationTimeMs }], canSpawnOnWorkerThread(), child)
+  // Prefer in-process Windows tree termination before spawning taskkill.exe.
+  return endSpawnedWindowsTree({ pid, creationTimeMs }, child)
+}
+
+function endSpawnedWindowsTree(
+  target: TrackedWindowsPidTarget,
+  child: StoppedCommandChild
+): TreeKillHandle {
+  const wait = Promise.withResolvers<void>()
+  const settled = Promise.withResolvers<boolean>()
+  let asyncNativeStarted = false
+  let usedTaskkill = false
+  const endedPromise = endWindowsProcessTree(target.pid, () => {
+    usedTaskkill = true
+    if (
+      asyncNativeStarted &&
+      (childHasExited(child) ||
+        !matchesBoundWindowsIdentity(target.pid, target.creationTimeMs) ||
+        !admitTreeKillPid(target.pid))
+    ) {
+      killFallbackRoot(child, true)
+      wait.resolve()
+      return Promise.resolve(false)
+    }
+    const fallback = runTaskkill([target], canSpawnOnWorkerThread(), child)
+    void fallback.wait.then(wait.resolve)
+    return fallback.settled
+  })
+  asyncNativeStarted = true
+  void endedPromise.then((ended) => {
+    if (!ended && !usedTaskkill) {
+      killFallbackRoot(child)
+    }
+    wait.resolve()
+    settled.resolve(ended)
+  })
+  return { wait: wait.promise, settled: settled.promise }
 }
 
 /** `settled` is true when taskkill reported every tree ended. A walk with a root may outlive the caller `wait`;

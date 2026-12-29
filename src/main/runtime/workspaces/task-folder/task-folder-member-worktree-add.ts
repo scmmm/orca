@@ -1,4 +1,5 @@
 import { parseWslUncPath } from '#shared/file-access/wsl-paths'
+import { checkoutWorkersGitArgs } from '../../../git/worktrees/creation/checkout-workers-git-args'
 import { runWorktreeAddWithMissingRegistrationRecovery } from '../../../git/worktrees/creation/worktree-add-missing-registration'
 import { getLocalWorktreePathAccess } from '../../../workspaces/removal/local-worktree-filesystem'
 import { isWorktreePathMissing } from '../../../workspaces/removal/worktree-removal-safety'
@@ -31,7 +32,7 @@ export async function addMemberWorktreeOrUndo(args: {
       checkoutPath,
       ...(startPoint ? [startPoint] : [])
     ],
-    checkoutWorkersArgs: [],
+    checkoutWorkersArgs: await checkoutWorkersGitArgs(repoPath, repoOptions),
     noCheckout: false,
     noTimeout: true,
     options: {

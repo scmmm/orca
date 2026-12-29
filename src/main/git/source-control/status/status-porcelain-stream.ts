@@ -1,6 +1,7 @@
 import { stat } from 'node:fs/promises'
 import * as path from 'node:path'
 import { BoundedMap } from '../../../../shared/collections/bounded-map'
+import { normalizeRuntimePathForComparison } from '../../../../shared/file-access/cross-platform-path'
 import { StatusPorcelainParser } from '../../../../shared/git/status/git-status-porcelain-parser'
 import { isIncompleteChildOutput } from '../../../../shared/process-streams/bounded-child-output-drain'
 import { gitExecFileAsync } from '../../command-runner/git-exec-file'
@@ -39,6 +40,13 @@ const ALL_UNTRACKED_FILES_ARG = '--untracked-files=all'
 const expansionFallbackAtMs = new BoundedMap<string, number>({ maxEntries: 256 })
 // Expansion fallbacks (many or out-of-cwd directories) tend to persist; retry the cheap scan only occasionally.
 const EXPANSION_FALLBACK_RETRY_MS = 60_000
+// Windows has no gitdir socket to stat; cache stopped-daemon misses briefly while still probing every live daemon.
+const win32FsmonitorStoppedAtMs = new BoundedMap<string, number>({ maxEntries: 256 })
+const FSMONITOR_STOPPED_RETRY_MS = 60_000
+
+function statusWorktreeKey(worktreePath: string, wslDistro?: string): string {
+  return `${wslDistro ?? ''}\0${normalizeRuntimePathForComparison(worktreePath)}`
+}
 
 /** Rollback switch: `ORCA_GIT_STATUS_UNTRACKED_EXPANSION=0` restores the plain `-uall` scan. */
 function isUntrackedExpansionEnabled(): boolean {
@@ -47,14 +55,18 @@ function isUntrackedExpansionEnabled(): boolean {
 
 async function hasRunningFsmonitor(
   worktreePath: string,
+  worktreeKey: string,
   options: GetStatusOptions,
   config: StampedGitConfig
 ): Promise<boolean> {
   // Git keeps the daemon's socket in the gitdir, except on Windows and network checkouts (which need allowRemote).
-  if (
-    process.platform !== 'win32' &&
-    !isGitConfigTrue(config.values.get('fsmonitor.allowremote'))
-  ) {
+  if (process.platform === 'win32') {
+    const stoppedAtMs = win32FsmonitorStoppedAtMs.get(worktreeKey)
+    if (stoppedAtMs !== undefined && performance.now() - stoppedAtMs < FSMONITOR_STOPPED_RETRY_MS) {
+      return false
+    }
+    win32FsmonitorStoppedAtMs.delete(worktreeKey)
+  } else if (!isGitConfigTrue(config.values.get('fsmonitor.allowremote'))) {
     const socketPath = path.join(
       await resolveGitDir(worktreePath, options),
       'fsmonitor--daemon.ipc'
@@ -68,8 +80,12 @@ async function hasRunningFsmonitor(
       ...gitReadOptionsForWorktree(worktreePath, options),
       timeout: 1000
     })
+    win32FsmonitorStoppedAtMs.delete(worktreeKey)
     return true
   } catch {
+    if (process.platform === 'win32' && !options.signal?.aborted) {
+      win32FsmonitorStoppedAtMs.set(worktreeKey, performance.now())
+    }
     return false
   }
 }
@@ -84,7 +100,7 @@ export async function readStatusPorcelain(
   limit: number,
   sharedLinks: readonly string[]
 ): Promise<StatusPorcelainRead> {
-  const worktreeKey = JSON.stringify([worktreePath, options.wslDistro ?? ''])
+  const worktreeKey = statusWorktreeKey(worktreePath, options.wslDistro)
   const fallbackAtMs = expansionFallbackAtMs.get(worktreeKey)
   // Git never uses the untracked cache when it also collects ignored paths.
   const forceAll =
@@ -97,14 +113,20 @@ export async function readStatusPorcelain(
     forceAll && !periodicRefresh
       ? undefined
       : await readStatusStampedGitConfig(worktreePath, options)
-  // Probe on every refresh: status restarts a stopped daemon, so a remembered answer could revive one.
+  const fsmonitorEligible =
+    Boolean(stampedConfig) &&
+    isGitConfigTrue(stampedConfig?.values.get('core.fsmonitor')) &&
+    // Status also runs inside each submodule, where it could start another daemon.
+    !stampedConfig?.hasSubmodules
+  if (stampedConfig && !fsmonitorEligible) {
+    win32FsmonitorStoppedAtMs.delete(worktreeKey)
+  }
+  // Never cache positive answers: status restarts a stopped daemon, so a remembered true could revive one.
   const reuseFsmonitor =
     periodicRefresh &&
     stampedConfig &&
-    isGitConfigTrue(stampedConfig.values.get('core.fsmonitor')) &&
-    // Status also runs inside each submodule, where it could start another daemon.
-    !stampedConfig.hasSubmodules &&
-    (await hasRunningFsmonitor(worktreePath, options, stampedConfig))
+    fsmonitorEligible &&
+    (await hasRunningFsmonitor(worktreePath, worktreeKey, options, stampedConfig))
   const scanOptions: PorcelainScanOptions = reuseFsmonitor
     ? { ...options, useConfiguredFsmonitor: true }
     : options

@@ -1,3 +1,4 @@
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import { gitExecFileAsync } from '../../command-runner/git-exec-file'
 import {
   getErrorCode,
@@ -19,7 +20,7 @@ const checkoutWorkersCache = new Map<string, CheckoutWorkersCacheEntry>()
 const inFlightProbes = new Map<string, Promise<boolean | undefined>>()
 
 function cacheKey(cwd: string, wslDistro?: string): string {
-  return `${wslDistro ?? ''}\0${cwd}`
+  return `${wslDistro ?? ''}\0${normalizeRuntimePathForComparison(cwd)}`
 }
 
 function readCached(key: string): boolean | undefined {
