@@ -1,6 +1,11 @@
 import { access } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
+import type { GitConfigSnapshot } from '#shared/git/commands/git-config-snapshot-runner'
+import {
+  deriveGitRemotesFromConfig,
+  type DerivedGitRemotes
+} from '#shared/git/remotes/git-review-branch-source'
 import { iterateNulDelimitedFields } from '../../../../shared/git/commands/nul-delimited-fields'
 import { resolveWorktreeHostPath } from '../../../../shared/git/metadata/git-metadata-path'
 import { ownRetainedString } from '../../../../shared/text/own-retained-string'
@@ -40,6 +45,9 @@ export type ParsedGitConfigList = {
   diffTextconvDrivers: Set<string>
   hasBlameIgnoreRevsFile: boolean
   hasSubmodules: boolean
+  reviewConfig: GitConfigSnapshot
+  hasRepoConfigOrigin: boolean
+  hasInvalidRemoteConfig: boolean
   inputFiles: string[]
   originFiles: ReadonlySet<string>
   conditionalIncludeTargets: ReadonlySet<string>
@@ -70,6 +78,31 @@ export function dedupeConfigFiles(files: readonly string[]): string[] {
   return unique
 }
 
+/** Match Git's `git_env_bool("GIT_CONFIG_NOSYSTEM", 0)` semantics. */
+export function isGitConfigNoSystemEnabled(raw: string | undefined): boolean {
+  if (raw === undefined) {
+    return false
+  }
+  const normalized = raw.trim().toLowerCase()
+  if (
+    normalized === '' ||
+    normalized === '0' ||
+    normalized === 'false' ||
+    normalized === 'no' ||
+    normalized === 'off'
+  ) {
+    return false
+  }
+  if (normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on') {
+    return true
+  }
+  if (/^-?\d+$/.test(normalized)) {
+    return Number(normalized) !== 0
+  }
+  // Treat unrecognized values conservatively so system configs stay signed.
+  return false
+}
+
 export function hasRelativeConfigEnvOverride(): boolean {
   const globalOverride = process.env.GIT_CONFIG_GLOBAL
   const systemOverride = process.env.GIT_CONFIG_SYSTEM
@@ -79,21 +112,58 @@ export function hasRelativeConfigEnvOverride(): boolean {
   )
 }
 
+const STRING_REMOTE_SUBKEYS = new Set(['url', 'pushurl', 'push', 'fetch', 'vcs'])
+const RETAINED_BRANCH_SUBKEYS = new Set(['remote', 'pushremote', 'merge', 'base'])
+
+function classifyReviewConfigKey(rawKey: string): 'boolean-or-string' | 'string' | null {
+  if (rawKey === 'push.autosetupremote') {
+    return 'boolean-or-string'
+  }
+  if (rawKey === 'remote.pushdefault' || rawKey === 'push.default') {
+    return 'string'
+  }
+  if (
+    rawKey.startsWith('url.') &&
+    (rawKey.endsWith('.insteadof') || rawKey.endsWith('.pushinsteadof'))
+  ) {
+    return 'string'
+  }
+  if (rawKey.startsWith('remote.')) {
+    const lastDot = rawKey.lastIndexOf('.')
+    if (lastDot <= 'remote.'.length) {
+      return null
+    }
+    const subkey = rawKey.slice(lastDot + 1)
+    return STRING_REMOTE_SUBKEYS.has(subkey) ? 'string' : 'boolean-or-string'
+  }
+  if (rawKey.startsWith('branch.')) {
+    const lastDot = rawKey.lastIndexOf('.')
+    if (lastDot <= 'branch.'.length) {
+      return null
+    }
+    return RETAINED_BRANCH_SUBKEYS.has(rawKey.slice(lastDot + 1)) ? 'string' : null
+  }
+  return null
+}
+
 /** Parse `--list --show-origin -z` (`<origin>\0<key>\n<value>\0`) into values and every file that feeds them. */
 export function parseStampedGitConfigList(
   stdout: string,
-  locations: { hostWorktreePath: string; gitDir: string }
+  locations: { hostWorktreePath: string; gitDir: string; commonDir?: string }
 ): ParsedGitConfigList {
   const values = new Map<StampedGitConfigKey, string>()
   const diffTextconvDrivers = new Set<string>()
+  const reviewConfig: GitConfigSnapshot = new Map()
   let hasBlameIgnoreRevsFile = false
   let hasSubmodules = false
+  let hasInvalidRemoteConfig = false
   const inputFiles = new Map<string, string>()
   const originKeys = new Set<string>()
   const originFiles = new Set<string>()
   const conditionalIncludeTargets = new Set<string>()
   let hasConditionalInclude = false
   let hasNonFileOrigin = false
+  const repoConfigKey = configFileKey(path.join(locations.commonDir ?? locations.gitDir, 'config'))
   let origin: string | null = null
   for (const field of iterateNulDelimitedFields(stdout)) {
     if (origin === null) {
@@ -123,6 +193,19 @@ export function parseStampedGitConfigList(
     }
     if (rawKey.startsWith('includeif.')) {
       hasConditionalInclude = true
+    }
+    const reviewKind = classifyReviewConfigKey(rawKey)
+    if (reviewKind !== null) {
+      if (reviewKind === 'string' && newline === -1) {
+        hasInvalidRemoteConfig = true
+      } else {
+        let existing = reviewConfig.get(rawKey)
+        if (!existing) {
+          existing = []
+          reviewConfig.set(ownRetainedString(rawKey), existing)
+        }
+        existing.push(ownRetainedString(rawValue))
+      }
     }
     const retainedKey = RETAINED_CONFIG_KEYS.get(rawKey)
     if (retainedKey !== undefined) {
@@ -184,6 +267,9 @@ export function parseStampedGitConfigList(
     diffTextconvDrivers,
     hasBlameIgnoreRevsFile,
     hasSubmodules,
+    reviewConfig,
+    hasRepoConfigOrigin: originKeys.has(repoConfigKey),
+    hasInvalidRemoteConfig,
     inputFiles: [...inputFiles.values()],
     originFiles,
     conditionalIncludeTargets,
@@ -208,24 +294,46 @@ type StampedConfigValues = {
   hasBlameIgnoreRevsFile: boolean
   /** Any submodule registered by `git submodule add`, `init` or a recursive clone. */
   hasSubmodules: boolean
+  /** Compact retained remote, URL-rewrite, push, and branch review keys. */
+  reviewConfig: GitConfigSnapshot
+  /** Derived remote names and fetch/push URLs matching real Git semantics. */
+  remotes?: DerivedGitRemotes
+  /** True when legacy `.git/remotes` or `.git/branches` exists in `commonDir`. */
+  hasLegacyRemotesDir: boolean
+  /** True when `remotes` & `reviewConfig` reflect accepted repo config with no legacy/corrupt overrides. */
+  canDeriveRemotes: boolean
 }
 
 export function buildStampedGitConfig(
   config: StampedConfigValues,
   files: readonly string[],
   locations: Pick<ConfigLocations, 'commonDir' | 'hostWorktreePath'>
-): StampedConfigValues & {
+): Omit<StampedConfigValues, 'remotes'> & {
+  remotes: DerivedGitRemotes
   /** Config origins, include targets, and standard files that could be created. */
   files: readonly string[]
   /** info/attributes and the effective global attributes file. */
   attributeFiles: readonly string[]
 } {
-  const { values, diffTextconvDrivers, hasBlameIgnoreRevsFile, hasSubmodules } = config
+  const {
+    values,
+    diffTextconvDrivers,
+    hasBlameIgnoreRevsFile,
+    hasSubmodules,
+    reviewConfig,
+    hasLegacyRemotesDir,
+    canDeriveRemotes
+  } = config
+  const remotes = config.remotes ?? deriveGitRemotesFromConfig(reviewConfig)
   return {
     values,
     diffTextconvDrivers,
     hasBlameIgnoreRevsFile,
     hasSubmodules,
+    reviewConfig,
+    remotes,
+    hasLegacyRemotesDir,
+    canDeriveRemotes,
     files,
     attributeFiles: [
       path.join(locations.commonDir, 'info', 'attributes'),
@@ -279,20 +387,27 @@ export function buildConfigCandidates(
   discoveredSystemFiles: Iterable<string>
 ): string[] {
   const { home, xdgConfigHome } = gitHomeDirectories()
+  const noSystem = isGitConfigNoSystemEnabled(process.env.GIT_CONFIG_NOSYSTEM)
   const windowsProgramDataConfig =
-    process.platform === 'win32' && process.env.PROGRAMDATA
+    !noSystem && process.platform === 'win32' && process.env.PROGRAMDATA
       ? [path.join(process.env.PROGRAMDATA, 'Git', 'config')]
       : []
-  const systemCandidates = process.env.GIT_CONFIG_NOSYSTEM
+  const systemCandidates = noSystem
     ? []
-    : process.env.GIT_CONFIG_SYSTEM
-      ? [path.resolve(hostWorktreePath, process.env.GIT_CONFIG_SYSTEM)]
+    : process.env.GIT_CONFIG_SYSTEM !== undefined
+      ? process.env.GIT_CONFIG_SYSTEM
+        ? [path.resolve(hostWorktreePath, process.env.GIT_CONFIG_SYSTEM)]
+        : []
       : [...discoveredSystemFiles]
   return dedupeConfigFiles([
     path.join(commonDir, 'config'),
     path.join(gitDir, 'config.worktree'),
-    ...(process.env.GIT_CONFIG_GLOBAL
-      ? [path.resolve(hostWorktreePath, process.env.GIT_CONFIG_GLOBAL)]
+    path.join(commonDir, 'remotes'),
+    path.join(commonDir, 'branches'),
+    ...(process.env.GIT_CONFIG_GLOBAL !== undefined
+      ? process.env.GIT_CONFIG_GLOBAL
+        ? [path.resolve(hostWorktreePath, process.env.GIT_CONFIG_GLOBAL)]
+        : []
       : [path.join(home, '.gitconfig'), path.join(xdgConfigHome, 'git', 'config')]),
     ...windowsProgramDataConfig,
     ...systemCandidates

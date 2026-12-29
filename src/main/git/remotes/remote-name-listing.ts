@@ -1,5 +1,7 @@
 import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import { wslDistroForCommand } from '#shared/file-access/wsl-paths'
+import { peekKnownRepoLocation } from '../../github/repositories/local-git-config-signature-files'
+import { readStampedGitConfig } from '../source-control/input-stamps/stamped-git-config'
 import { readEffectiveLocalGitConfigSignature } from './effective-git-config-signature'
 import { runCoalescedProbe, type CoalescedProbes } from './coalesced-probe'
 import type { GitAdmissionTier } from '#shared/rpc-contract/source-control/git-admission-tier-params'
@@ -131,6 +133,28 @@ export async function listCachedRemoteNames(
   return runCoalescedProbe(remoteNameListingInFlight, inFlightKey, async (ownsKey) => {
     const configContext = listingGitConfigContext(repoPath, effectiveOptions)
     const configSignatureBefore = await readEffectiveLocalGitConfigSignature(configContext)
+    if (!effectiveOptions.wslDistro) {
+      if (configSignatureBefore !== undefined) {
+        const stamped = await withRepositoryGitCause(
+          repoPath,
+          effectiveOptions,
+          { family: 'refs', reason: 'remote-probe', cache: 'miss' },
+          () =>
+            readStampedGitConfig(
+              repoPath,
+              effectiveOptions.admissionTier
+                ? { admissionTier: effectiveOptions.admissionTier }
+                : {},
+              { revalidateAgedByStat: true }
+            )
+        )
+        if (stamped && !stamped.hasLegacyRemotesDir && stamped.canDeriveRemotes) {
+          return [...stamped.remotes.remoteNames]
+        }
+      } else if (peekKnownRepoLocation(repoPath) === 'non-git') {
+        return null
+      }
+    }
     // Ordered when Git starts, after admission: a read queued behind a newer one runs later and sees more.
     let readOrder = 0
     const remotes = await listUncachedRemoteNames(repoPath, effectiveOptions, () => {

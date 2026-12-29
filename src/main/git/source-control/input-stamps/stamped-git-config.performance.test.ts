@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as gitRunner from '../../command-runner/git-exec-file'
-import { readStampedGitConfig } from './stamped-git-config'
+import { _resetStampedGitConfigCacheForTests, readStampedGitConfig } from './stamped-git-config'
 
 const roots: string[] = []
 const savedEnv: Record<string, string | undefined> = {}
@@ -71,6 +71,7 @@ function countConfigListSpawns(): () => number {
 }
 
 beforeEach(() => {
+  _resetStampedGitConfigCacheForTests()
   vi.useFakeTimers({ shouldAdvanceTime: true })
 })
 

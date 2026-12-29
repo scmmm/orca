@@ -1,4 +1,13 @@
-import type { GitReviewBranchSource } from '#shared/git/remotes/git-review-branch-source'
+import {
+  createGitReviewBranchSourceResolverFromConfig,
+  type GitReviewBranchSource
+} from '#shared/git/remotes/git-review-branch-source'
+import { haveBranchRefsChanged } from '../../../git/refs/snapshot/branch-refs-stamp'
+import { withRepositoryGitCause } from '../../../git/repository-git-cause'
+import {
+  isStampedGitConfigCurrent,
+  readStampedGitConfig
+} from '../../../git/source-control/input-stamps/stamped-git-config'
 import {
   trackedUpstreamSnapshotCache,
   trackedUpstreamSnapshotInFlight,
@@ -12,6 +21,7 @@ import {
   canUseCachedTrackedUpstreamBranch,
   doesTrackedUpstreamCacheConfigSignatureMatch,
   getTrackedUpstreamRoute,
+  isRefStampedTrackedUpstreamSnapshot,
   type TrackedUpstreamBranch,
   type TrackedUpstreamSnapshot,
   type TrackedUpstreamSnapshotCacheEntry,
@@ -137,20 +147,40 @@ async function lookupTrackedUpstreamSnapshot(
   const { cacheKey } = route
   const routeIsCurrent = () =>
     getTrackedUpstreamRoute(repoPath, connectionId, localGitOptions).runsIn === route.runsIn
+  const isStamped = (value: TrackedUpstreamSnapshot): boolean =>
+    route.signed && isRefStampedTrackedUpstreamSnapshot(value)
+  const isUnexpired = (value: TrackedUpstreamSnapshot): boolean =>
+    isStamped(value) || value.expiresAt > Date.now()
   const serves = (value: TrackedUpstreamSnapshot): boolean =>
-    value.expiresAt > Date.now() &&
+    isUnexpired(value) &&
     canUseCachedTrackedUpstreamBranch(value, branchName) &&
     (!includeReviewSources || value.reviewSourceResolver !== undefined)
   const validate = async (
     value: TrackedUpstreamSnapshot,
     allowUnsignedHit = false
-  ): Promise<boolean> =>
-    (await doesTrackedUpstreamCacheConfigSignatureMatch(
-      value,
-      repoPath,
-      route,
-      allowUnsignedHit
-    )) && value.expiresAt > Date.now()
+  ): Promise<boolean> => {
+    if (
+      !(await doesTrackedUpstreamCacheConfigSignatureMatch(
+        value,
+        repoPath,
+        route,
+        allowUnsignedHit
+      ))
+    ) {
+      return false
+    }
+    if (
+      route.signed &&
+      value.stampedConfig &&
+      !(await isStampedGitConfigCurrent(repoPath, localGitOptions, value.stampedConfig))
+    ) {
+      return false
+    }
+    if (isStamped(value)) {
+      return !(await haveBranchRefsChanged(value.branchRefsStamp!))
+    }
+    return value.expiresAt > Date.now()
+  }
   const join = async (
     probe: Promise<TrackedUpstreamSnapshotProbeResult>
   ): Promise<TrackedUpstreamSnapshotProbeResult | undefined> => {
@@ -174,7 +204,62 @@ async function lookupTrackedUpstreamSnapshot(
         return snapshotFromEntry(cached)
       }
       deleteTrackedUpstreamSnapshot(cacheKey, cached)
-    } else if (cached.expiresAt <= Date.now()) {
+    } else if (
+      route.signed &&
+      includeReviewSources &&
+      !cached.reviewSourceResolver &&
+      cached.rawUpstreamsByBranchName !== undefined &&
+      isUnexpired(cached)
+    ) {
+      const validBefore = await validate(cached, true)
+      if (!routeIsCurrent()) {
+        return TRACKED_UPSTREAM_ROUTE_CHANGED
+      }
+      if (!validBefore) {
+        deleteTrackedUpstreamSnapshot(cacheKey, cached)
+      } else {
+        const stampedConfig = await withRepositoryGitCause(
+          repoPath,
+          localGitOptions,
+          { family: 'refs', reason: 'tracked-upstream', cache: 'miss' },
+          () => readStampedGitConfig(repoPath, localGitOptions, { revalidateAgedByStat: true })
+        )
+        if (!routeIsCurrent()) {
+          return TRACKED_UPSTREAM_ROUTE_CHANGED
+        }
+        if (
+          stampedConfig &&
+          !stampedConfig.hasLegacyRemotesDir &&
+          stampedConfig.canDeriveRemotes &&
+          (await validate(cached, true))
+        ) {
+          if (!routeIsCurrent()) {
+            return TRACKED_UPSTREAM_ROUTE_CHANGED
+          }
+          const reviewSourceResolver = createGitReviewBranchSourceResolverFromConfig(
+            stampedConfig.reviewConfig,
+            stampedConfig.remotes
+          )
+          const rawUpstreamsByBranchName = new Map(cached.rawUpstreamsByBranchName)
+          if (!rawUpstreamsByBranchName.has(branchName)) {
+            rawUpstreamsByBranchName.set(branchName, '')
+          }
+          const upgraded = {
+            ...(cached.gitConfigSignature ? { gitConfigSignature: cached.gitConfigSignature } : {}),
+            ...(cached.branchRefsStamp ? { branchRefsStamp: cached.branchRefsStamp } : {}),
+            stampedConfig,
+            upstreamsByBranchName: cached.upstreamsByBranchName,
+            rawUpstreamsByBranchName,
+            reviewSourceResolver,
+            expiresAt: cached.expiresAt
+          }
+          if (trackedUpstreamSnapshotCache.get(cacheKey) === cached) {
+            publishTrackedUpstreamSnapshot(cacheKey, upgraded)
+          }
+          return { ...upgraded, cacheable: true, coherent: true, probeFailed: false }
+        }
+      }
+    } else if (!isUnexpired(cached)) {
       deleteTrackedUpstreamSnapshot(cacheKey, cached)
     }
     // A valid entry that lacks this branch or a resolver stays until a successful probe replaces it.
@@ -211,13 +296,12 @@ async function lookupTrackedUpstreamSnapshot(
       return failTrackedUpstreamSnapshot(result)
     }
     superseded = trackedUpstreamSnapshotGenerations.get(cacheKey) !== generation
-    const now = Date.now()
-    if (result.cacheable && !superseded && result.expiresAt > now) {
+    if (result.cacheable && !superseded && isUnexpired(result)) {
       const previous =
         force && !includeReviewSources ? trackedUpstreamSnapshotCache.get(cacheKey) : undefined
       if (
         previous?.reviewSourceResolver &&
-        previous.expiresAt > now &&
+        isUnexpired(previous) &&
         (!route.signed ||
           (result.gitConfigSignature && previous.gitConfigSignature === result.gitConfigSignature))
       ) {
@@ -226,6 +310,8 @@ async function lookupTrackedUpstreamSnapshot(
       }
       publishTrackedUpstreamSnapshot(cacheKey, {
         ...(result.gitConfigSignature ? { gitConfigSignature: result.gitConfigSignature } : {}),
+        ...(result.branchRefsStamp ? { branchRefsStamp: result.branchRefsStamp } : {}),
+        ...(result.stampedConfig ? { stampedConfig: result.stampedConfig } : {}),
         upstreamsByBranchName: result.upstreamsByBranchName,
         ...(result.rawUpstreamsByBranchName
           ? { rawUpstreamsByBranchName: result.rawUpstreamsByBranchName }

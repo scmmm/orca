@@ -80,27 +80,172 @@ export type GitReviewBranchSourceResolver = {
   remoteNames: string[]
 }
 
-/** One repository snapshot resolves any queried branch lazily, avoiding per-branch allocation for the whole repo. */
-export async function createGitReviewBranchSourceResolver(
-  runGit: GitExec
-): Promise<GitReviewBranchSourceResolver> {
-  const config = await readGitConfigSnapshot(runGit)
-  const { stdout } = await runGit(['remote', '-v'])
-  const remotes = new Map<string, { fetch: string[]; push: string[] }>()
-  for (const line of stdout.split(/\r?\n/)) {
-    const entry = parseGitRemoteVerboseLine(line)
+type UrlRewriteRule = {
+  prefix: string
+  base: string
+}
+
+export type DerivedGitRemotes = {
+  remoteNames: string[]
+  byName: Map<string, { fetch: string[]; push: string[]; rawUrls: string[] }>
+  rewriteFetchUrl: (url: string) => string
+  rewritePushUrl: (url: string) => string
+}
+
+function matchLongestUrlRewrite(rules: readonly UrlRewriteRule[], url: string): string | undefined {
+  let best: UrlRewriteRule | undefined
+  for (const rule of rules) {
+    if (url.startsWith(rule.prefix) && (!best || rule.prefix.length > best.prefix.length)) {
+      best = rule
+    }
+  }
+  return best ? best.base + url.slice(best.prefix.length) : undefined
+}
+
+/** Derive `git remote`, `git remote -v`, and `git remote get-url` views from `git config --list` snapshot. */
+export function deriveGitRemotesFromConfig(config: GitConfigSnapshot): DerivedGitRemotes {
+  const insteadOfRules: UrlRewriteRule[] = []
+  const pushInsteadOfRules: UrlRewriteRule[] = []
+  const rawRemotes = new Map<string, { rawUrls: string[]; rawPushUrls: string[] }>()
+
+  for (const [key, values] of config) {
+    if (key.startsWith('url.')) {
+      if (key.endsWith('.insteadof')) {
+        const base = key.slice('url.'.length, -'.insteadof'.length)
+        for (const prefix of values) {
+          insteadOfRules.push({ prefix, base })
+        }
+      } else if (key.endsWith('.pushinsteadof')) {
+        const base = key.slice('url.'.length, -'.pushinsteadof'.length)
+        for (const prefix of values) {
+          pushInsteadOfRules.push({ prefix, base })
+        }
+      }
+      continue
+    }
+    if (!key.startsWith('remote.')) {
+      continue
+    }
+    const lastDot = key.lastIndexOf('.')
+    if (lastDot <= 'remote.'.length) {
+      continue
+    }
+    const name = key.slice('remote.'.length, lastDot)
+    const subkey = key.slice(lastDot + 1)
+    let entry = rawRemotes.get(name)
+    if (!entry) {
+      entry = { rawUrls: [], rawPushUrls: [] }
+      rawRemotes.set(name, entry)
+    }
+    if (subkey === 'url') {
+      for (const value of values) {
+        if (value === '') {
+          entry.rawUrls.length = 0
+        } else {
+          entry.rawUrls.push(value)
+        }
+      }
+    } else if (subkey === 'pushurl') {
+      for (const value of values) {
+        if (value === '') {
+          entry.rawPushUrls.length = 0
+        } else {
+          entry.rawPushUrls.push(value)
+        }
+      }
+    }
+  }
+
+  const rewriteFetch = (url: string): string => matchLongestUrlRewrite(insteadOfRules, url) ?? url
+  const rewritePush = (url: string): string =>
+    matchLongestUrlRewrite(pushInsteadOfRules, url) ??
+    matchLongestUrlRewrite(insteadOfRules, url) ??
+    url
+
+  const remoteNames = [...rawRemotes.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const byName = new Map<string, { fetch: string[]; push: string[]; rawUrls: string[] }>()
+
+  for (const name of remoteNames) {
+    const raw = rawRemotes.get(name)!
+    const rewrittenUrls = raw.rawUrls.map(rewriteFetch)
+    const fetch = rewrittenUrls.length > 0 ? [rewrittenUrls[0]] : []
+    let push: string[]
+    if (raw.rawPushUrls.length > 0) {
+      // Git applies `insteadOf` (never `pushInsteadOf`) to explicit `remote.<name>.pushurl`.
+      push = raw.rawPushUrls.map(rewriteFetch)
+    } else {
+      const aliasedPush: string[] = []
+      for (const rawUrl of raw.rawUrls) {
+        const matched = matchLongestUrlRewrite(pushInsteadOfRules, rawUrl)
+        if (matched !== undefined) {
+          aliasedPush.push(matched)
+        }
+      }
+      push = aliasedPush.length > 0 ? aliasedPush : rewrittenUrls
+    }
+    byName.set(name, { fetch, push, rawUrls: [...raw.rawUrls] })
+  }
+
+  return {
+    remoteNames,
+    byName,
+    rewriteFetchUrl: rewriteFetch,
+    rewritePushUrl: rewritePush
+  }
+}
+
+export function formatGitRemoteVerbose(remotes: DerivedGitRemotes): string {
+  if (remotes.remoteNames.length === 0) {
+    return ''
+  }
+  const lines: string[] = []
+  for (const name of remotes.remoteNames) {
+    const entry = remotes.byName.get(name)
     if (!entry) {
       continue
     }
-    const urls = remotes.get(entry.name) ?? { fetch: [], push: [] }
-    urls[entry.direction].push(entry.url)
-    remotes.set(entry.name, urls)
+    if (entry.fetch.length > 0) {
+      lines.push(`${name}\t${entry.fetch[0]} (fetch)`)
+    } else {
+      lines.push(`${name}\t`)
+    }
+    for (const pushUrl of entry.push) {
+      lines.push(`${name}\t${pushUrl} (push)`)
+    }
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+}
+
+export function getGitRemoteFetchUrl(
+  remotes: DerivedGitRemotes,
+  remoteName: string
+): string | undefined {
+  const entry = remotes.byName.get(remoteName)
+  if (!entry) {
+    return undefined
+  }
+  // Git's `remotes_remote_get_1` falls back to `alias_url(name, &rewrites)` when a configured remote has no URL.
+  return `${entry.fetch[0] ?? remotes.rewriteFetchUrl(remoteName)}\n`
+}
+
+/** Resolve review branch sources directly from a `GitConfigSnapshot` without spawning `git remote -v`. */
+export function createGitReviewBranchSourceResolverFromConfig(
+  config: GitConfigSnapshot,
+  derived: DerivedGitRemotes = deriveGitRemotesFromConfig(config)
+): GitReviewBranchSourceResolver {
+  const remotes = new Map<string, { fetch: string[]; push: string[] }>()
+  for (const name of derived.remoteNames) {
+    const entry = derived.byName.get(name)
+    if (entry && (entry.fetch.length > 0 || entry.push.length > 0)) {
+      remotes.set(name, { fetch: entry.fetch, push: entry.push })
+    }
   }
   const get = (key: string): string | undefined => config.get(key)?.at(-1)?.trim() || undefined
   const remoteIdentities = new Map<string, string>()
   for (const [name, urls] of remotes) {
-    for (const url of [...urls.fetch, ...(config.get(`remote.${name}.url`) ?? [])]) {
-      if (!remoteIdentities.has(url)) {
+    const rawUrls = derived.byName.get(name)?.rawUrls ?? config.get(`remote.${name}.url`) ?? []
+    for (const url of [...urls.fetch, ...rawUrls]) {
+      if (url && !remoteIdentities.has(url)) {
         remoteIdentities.set(url, name)
       }
     }
@@ -118,7 +263,7 @@ export async function createGitReviewBranchSourceResolver(
     const result =
       urls ??
       (/^[a-z][a-z0-9+.-]*:\/\//i.test(remote) || /^[^\s/:]+@[^:]+:.+/.test(remote)
-        ? [rewritePushUrl(config, remote)]
+        ? [derived.rewritePushUrl(remote)]
         : [])
     if (result.length === 0) {
       throw new Error('Review source remote is unavailable')
@@ -245,6 +390,34 @@ export async function createGitReviewBranchSourceResolver(
   return { resolve, remoteNames: [...remotes.keys()] }
 }
 
+/** One repository snapshot resolves any queried branch lazily, avoiding per-branch allocation for the whole repo. */
+export async function createGitReviewBranchSourceResolver(
+  runGit: GitExec
+): Promise<GitReviewBranchSourceResolver> {
+  const config = await readGitConfigSnapshot(runGit)
+  const { stdout } = await runGit(['remote', '-v'])
+  const byName = new Map<string, { fetch: string[]; push: string[]; rawUrls: string[] }>()
+  for (const line of stdout.split(/\r?\n/)) {
+    const entry = parseGitRemoteVerboseLine(line)
+    if (!entry) {
+      continue
+    }
+    const urls = byName.get(entry.name) ?? {
+      fetch: [],
+      push: [],
+      rawUrls: config.get(`remote.${entry.name}.url`)?.filter(Boolean) ?? []
+    }
+    urls[entry.direction].push(entry.url)
+    byName.set(entry.name, urls)
+  }
+  const derived = deriveGitRemotesFromConfig(config)
+  return createGitReviewBranchSourceResolverFromConfig(config, {
+    ...derived,
+    remoteNames: [...byName.keys()],
+    byName
+  })
+}
+
 /** `gh pr checkout` tracks refs/pull/N/head when it cannot push to the fork's branch. */
 function checkedOutPullNumber(config: GitConfigSnapshot, branch: string): number | null {
   const remote = config.get(`branch.${branch}.remote`)?.at(-1)
@@ -256,24 +429,4 @@ function checkedOutPullNumber(config: GitConfigSnapshot, branch: string): number
   const match = merges.length === 1 ? /^refs\/pull\/([1-9]\d*)\/head$/.exec(merges[0]) : null
   const number = Number(match?.[1])
   return Number.isSafeInteger(number) ? number : null
-}
-
-function rewritePushUrl(config: GitConfigSnapshot, url: string): string {
-  for (const suffix of ['.pushinsteadof', '.insteadof']) {
-    let match: { prefix: string; base: string } | undefined
-    for (const [key, values] of config) {
-      if (!key.startsWith('url.') || !key.endsWith(suffix)) {
-        continue
-      }
-      for (const prefix of values) {
-        if (url.startsWith(prefix) && (!match || prefix.length > match.prefix.length)) {
-          match = { prefix, base: key.slice(4, -suffix.length) }
-        }
-      }
-    }
-    if (match) {
-      return match.base + url.slice(match.prefix.length)
-    }
-  }
-  return url
 }

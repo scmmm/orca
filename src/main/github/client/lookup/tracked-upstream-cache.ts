@@ -1,6 +1,9 @@
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import type { GitReviewBranchSourceResolver } from '#shared/git/remotes/git-review-branch-source'
 import { splitRemoteBranchName } from '#shared/git/remotes/git-remote-branch-name'
 import type { GitHubRepositoryIdentity as OwnerRepo } from '#shared/github/repositories/repository-identity'
+import type { BranchRefsStamp } from '../../../git/refs/snapshot/branch-refs-stamp'
+import type { StampedGitConfig } from '../../../git/source-control/input-stamps/stamped-git-config'
 import { readLocalGitConfigSignature } from '../../repositories/local-git-config-signature'
 import { githubRepoIdentityKey } from '#shared/github/repositories/repository-identity-key'
 import { predictLocalGitRunsIn } from '../../../git/command-runner/host-routing/git-runs-in'
@@ -18,10 +21,18 @@ export const TRACKED_UPSTREAM_SNAPSHOT_CACHE_MAX_ENTRIES = 512
 export type TrackedUpstreamSnapshot = {
   expiresAt: number
   gitConfigSignature?: string
+  branchRefsStamp?: BranchRefsStamp
+  stampedConfig?: StampedGitConfig
   upstreamsByBranchName: Map<string, TrackedUpstreamBranch | null>
   /** Raw upstream and remote name, parsed lazily for the requested branch. */
   rawUpstreamsByBranchName?: Map<string, string>
   reviewSourceResolver?: GitReviewBranchSourceResolver
+}
+
+export function isRefStampedTrackedUpstreamSnapshot(
+  snapshot: Pick<TrackedUpstreamSnapshot, 'branchRefsStamp' | 'gitConfigSignature'>
+): boolean {
+  return snapshot.branchRefsStamp !== undefined && snapshot.gitConfigSignature !== undefined
 }
 
 export type TrackedUpstreamSnapshotCacheEntry = TrackedUpstreamSnapshot & {
@@ -89,7 +100,7 @@ export function finishTrackedUpstreamSnapshotProbe(cacheKey: string, generation:
 
 export function pruneTrackedUpstreamSnapshotCache(now: number): void {
   for (const [cacheKey, cached] of trackedUpstreamSnapshotCache) {
-    if (cached.expiresAt <= now) {
+    if (!isRefStampedTrackedUpstreamSnapshot(cached) && cached.expiresAt <= now) {
       trackedUpstreamSnapshotCache.delete(cacheKey)
     }
   }
@@ -157,9 +168,10 @@ export function getTrackedUpstreamRoute(
   const runsIn = connectionId
     ? `ssh:${connectionId}`
     : predictLocalGitRunsIn(repoPath, localGitOptions.wslDistro)
-  const unc = process.platform === 'win32' && /^[\\/]{2}/.test(stripWin32LongPathPrefix(repoPath))
+  const stripped = stripWin32LongPathPrefix(repoPath)
+  const unc = process.platform === 'win32' && /^[\\/]{2}/.test(stripped)
   return {
-    cacheKey: [runsIn, repoPath].join('\0'),
+    cacheKey: [runsIn, normalizeRuntimePathForComparison(stripped)].join('\0'),
     runsIn,
     signed: runsIn === 'host' && !unc
   }

@@ -1,5 +1,10 @@
 import { BoundedMap } from '#shared/collections/bounded-map'
-import { configFileKey, isWithinDirectory, type ConfigLocations } from './stamped-git-config-parser'
+import {
+  configFileKey,
+  isGitConfigNoSystemEnabled,
+  isWithinDirectory,
+  type ConfigLocations
+} from './stamped-git-config-parser'
 
 const discoveredSystemConfigFiles = new BoundedMap<string, string>({ maxEntries: 16 })
 
@@ -14,7 +19,10 @@ export function recordDiscoveredSystemConfigFiles(
   conditionalIncludeTargets: ReadonlySet<string>,
   locations: Pick<ConfigLocations, 'commonDir' | 'gitDir'>
 ): void {
-  if (process.env.GIT_CONFIG_NOSYSTEM || process.env.GIT_CONFIG_SYSTEM) {
+  if (
+    isGitConfigNoSystemEnabled(process.env.GIT_CONFIG_NOSYSTEM) ||
+    process.env.GIT_CONFIG_SYSTEM
+  ) {
     return
   }
   const candidateKeys = new Set(candidates.map(configFileKey))

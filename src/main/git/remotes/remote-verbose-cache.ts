@@ -1,10 +1,16 @@
 import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import { wslDistroForCommand } from '#shared/file-access/wsl-paths'
+import { formatGitRemoteVerbose } from '#shared/git/remotes/git-review-branch-source'
 import type { GitAdmissionTier } from '#shared/rpc-contract/source-control/git-admission-tier-params'
+import {
+  isConfirmedNonGitHostDirectory,
+  peekKnownRepoLocation
+} from '../../github/repositories/local-git-config-signature-files'
 import { readEffectiveLocalGitConfigSignature } from './effective-git-config-signature'
 import { gitExecFileAsync } from '../command-runner/git-exec-file'
 import { routeLocalGitOptions } from '../command-runner/host-routing/local-git-runtime-route'
 import { withRepositoryGitCause } from '../repository-git-cause'
+import { readStampedGitConfig } from '../source-control/input-stamps/stamped-git-config'
 import { runCoalescedProbe, type CoalescedProbes } from './coalesced-probe'
 import { REMOTE_URL_PROBE_TIMEOUT_MS } from './remote-git-probe-timeout'
 import { isRemoteListingKnownEmpty } from './remote-name-listing'
@@ -90,6 +96,33 @@ export async function readCachedRemoteVerbose(
       ? undefined
       : await readEffectiveLocalGitConfigSignature(configContext)
   options.signal?.throwIfAborted()
+  if (!effectiveWslDistro && !hostGit) {
+    if (configSignatureBefore !== undefined) {
+      const stamped = await withRepositoryGitCause(
+        repoPath,
+        {},
+        { family: options.causeFamily ?? 'refs', reason: 'remote-probe', cache: 'miss' },
+        () =>
+          readStampedGitConfig(
+            repoPath,
+            {
+              ...(options.admissionTier ? { admissionTier: options.admissionTier } : {}),
+              ...(options.signal ? { signal: options.signal } : {})
+            },
+            { revalidateAgedByStat: true }
+          )
+      )
+      options.signal?.throwIfAborted()
+      if (stamped && !stamped.hasLegacyRemotesDir && stamped.canDeriveRemotes) {
+        return formatGitRemoteVerbose(stamped.remotes)
+      }
+    } else if (
+      peekKnownRepoLocation(repoPath) === 'non-git' ||
+      (await isConfirmedNonGitHostDirectory(repoPath))
+    ) {
+      throw new Error('fatal: not a git repository')
+    }
+  }
   const cached = remoteVerboseCache.get(cacheKey)
   if (cached && cached.expiresAt > now) {
     if (configSignatureBefore !== undefined && configSignatureBefore === cached.configSignature) {

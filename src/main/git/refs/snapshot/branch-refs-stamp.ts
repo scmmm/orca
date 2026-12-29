@@ -37,7 +37,7 @@ async function readPlace(path: string): Promise<Place> {
 export async function readBranchRefsStamp({
   commonDir,
   git
-}: BranchSnapshotIdentity): Promise<BranchRefsStamp | null> {
+}: Pick<BranchSnapshotIdentity, 'commonDir' | 'git'>): Promise<BranchRefsStamp | null> {
   if (wslDistroForCommand(commonDir, git.wslDistro)) {
     return null
   }

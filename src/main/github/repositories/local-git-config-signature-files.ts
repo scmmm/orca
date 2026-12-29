@@ -3,10 +3,16 @@ import { access, readFile, realpath, stat } from 'node:fs/promises'
 import { delimiter, dirname, join, normalize, win32 } from 'node:path'
 import { resolveWindowsPathExecutableDetailedAsync } from '@orca/process-host/windows-path-executable'
 import { windowsSystem32Binary } from '@orca/process-host/windows-system-binary'
+import { BoundedMap } from '#shared/collections/bounded-map'
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
+import { stripWin32LongPathPrefix } from '#shared/file-access/windows-path-access'
+import { wslDistroForCommand } from '#shared/file-access/wsl-paths'
+import { routeLocalGitOptions } from '../../git/command-runner/host-routing/local-git-runtime-route'
 import { findEnclosingGitDir, hasRelocatingGitEnv } from '../../git/source-control/resolve-git-dir'
 import {
   gitHomeDirectories,
-  hasRelativeConfigEnvOverride
+  hasRelativeConfigEnvOverride,
+  isGitConfigNoSystemEnabled
 } from '../../git/source-control/input-stamps/stamped-git-config-parser'
 import { getDiscoveredSystemConfigFiles } from '../../git/source-control/input-stamps/discovered-system-git-config'
 import { DIFF_STAMP_RACY_WRITE_MARGIN_MS } from '../../git/source-control/input-stamps/worktree-diff-stamp'
@@ -33,32 +39,7 @@ export function normalizeConfigPathKey(configPath: string): string {
   return process.platform === 'win32' ? normalize(configPath) : configPath
 }
 
-/** Match Git's `git_env_bool("GIT_CONFIG_NOSYSTEM", 0)` semantics. */
-function isGitConfigNoSystemEnabled(raw: string | undefined): boolean {
-  if (raw === undefined) {
-    return false
-  }
-  const normalized = raw.trim().toLowerCase()
-  if (
-    normalized === '' ||
-    normalized === '0' ||
-    normalized === 'false' ||
-    normalized === 'no' ||
-    normalized === 'off'
-  ) {
-    return false
-  }
-  if (normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on') {
-    return true
-  }
-  if (/^-?\d+$/.test(normalized)) {
-    return Number(normalized) !== 0
-  }
-  // Treat unrecognized values conservatively so system configs stay signed.
-  return false
-}
-
-async function windowsGitSystemConfigPaths(): Promise<string[] | null> {
+export async function windowsGitSystemConfigPaths(): Promise<string[] | null> {
   let lookup: { resolved: string | null; timedOut: boolean }
   try {
     lookup = await resolveWindowsPathExecutableDetailedAsync('git')
@@ -178,14 +159,60 @@ export function gitConfigEnvSignatureKey(): string {
   ])
 }
 
+type KnownRepoLocation = { gitDir: string; commonDir: string } | 'non-git'
+
+const knownRepoLocations = new BoundedMap<string, KnownRepoLocation>({ maxEntries: 512 })
+
+function repoLocationKey(repoPath: string): string {
+  return normalizeRuntimePathForComparison(stripWin32LongPathPrefix(repoPath))
+}
+
+export function peekKnownRepoLocation(repoPath: string): KnownRepoLocation | undefined {
+  return knownRepoLocations.get(repoLocationKey(repoPath))
+}
+
+function isEligibleHostPathForNonGitShortCircuit(repoPath: string): boolean {
+  if (hasRelocatingGitEnv() || wslDistroForCommand(repoPath)) {
+    return false
+  }
+  const stripped = stripWin32LongPathPrefix(repoPath)
+  if (stripped.startsWith('\\\\') || stripped.startsWith('//')) {
+    return false
+  }
+  const routeInput: { cwd: string; wslDistro?: string } = { cwd: repoPath }
+  return !routeLocalGitOptions(routeInput).wslDistro
+}
+
+async function isExistingDirectory(dirPath: string): Promise<boolean> {
+  try {
+    if (!(await stat(dirPath)).isDirectory()) {
+      return false
+    }
+    await realpath(dirPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Resolve repo-local config roots only (`commonDir/config` and `gitDir/config.worktree`). */
 export async function resolveRepoLocalGitConfigRoots(
   repoPath: string
 ): Promise<{ headPath: string; configPaths: readonly string[] } | null> {
+  const key = repoLocationKey(repoPath)
   const located = await findEnclosingGitDir(repoPath, {})
   if (!located) {
+    if (
+      isEligibleHostPathForNonGitShortCircuit(repoPath) &&
+      (await isExistingDirectory(repoPath))
+    ) {
+      knownRepoLocations.set(key, 'non-git')
+    } else {
+      knownRepoLocations.delete(key)
+    }
     return null
   }
+  knownRepoLocations.set(key, { gitDir: located.gitDir, commonDir: located.commonDir })
   return {
     headPath: join(located.gitDir, 'HEAD'),
     configPaths: [join(located.commonDir, 'config'), join(located.gitDir, 'config.worktree')]
@@ -243,7 +270,11 @@ export async function resolveGlobalAndSystemGitConfigRoots(
   }
 }
 
-/** Stat a config file with racy-write protection: recent writes hash small files and return the exact bytes read. */
+type RememberedRacyHash = { hash: string; verifiedSettled: boolean }
+
+const rememberedRacyFileHashes = new BoundedMap<string, RememberedRacyHash>({ maxEntries: 256 })
+
+/** Stat a config file with racy-write protection: recent writes hash small files and keep their signature stable past the 2s boundary. */
 export async function readConfigFileSignatureEntry(configPath: string): Promise<{
   signature: string
   stats: ConfigFileStats | null
@@ -263,11 +294,14 @@ export async function readConfigFileSignatureEntry(configPath: string): Promise<
     typeof fileStat.ino === 'number' && Number.isFinite(fileStat.ino) && fileStat.ino !== 0
       ? String(fileStat.ino)
       : '-'
+  const statKey = `${pathKey}\0${fileStat.mtimeMs}\0${fileStat.ctimeMs}\0${fileStat.size}\0${ino}`
   const nowMs = Date.now()
   const newestMs = Math.max(fileStat.mtimeMs, fileStat.ctimeMs)
+  const racy = nowMs - newestMs < DIFF_STAMP_RACY_WRITE_MARGIN_MS
+  const remembered = rememberedRacyFileHashes.get(statKey)
   let contentHash: string | undefined
   let contentText: string | undefined
-  if (nowMs - newestMs < DIFF_STAMP_RACY_WRITE_MARGIN_MS) {
+  if (racy || (remembered && !remembered.verifiedSettled)) {
     if (fileStat.size > MAX_RACY_CONFIG_HASH_BYTES) {
       throw new Error('Recent large config file cannot be proven unchanged')
     }
@@ -275,12 +309,15 @@ export async function readConfigFileSignatureEntry(configPath: string): Promise<
       const raw = await readFile(configPath)
       contentHash = createHash('sha256').update(raw).digest('hex')
       contentText = raw.toString('utf8')
+      rememberedRacyFileHashes.set(statKey, { hash: contentHash, verifiedSettled: !racy })
     } catch (error) {
       if (isDefinitiveAbsence(error)) {
         return { signature: `${pathKey}\0missing`, stats: null }
       }
       throw error
     }
+  } else if (remembered) {
+    contentHash = remembered.hash
   }
   const stats: ConfigFileStats = {
     mtimeMs: fileStat.mtimeMs,
@@ -289,8 +326,21 @@ export async function readConfigFileSignatureEntry(configPath: string): Promise<
     ino,
     ...(contentHash ? { contentHash } : {})
   }
-  const signature = contentHash
-    ? `${pathKey}\0${stats.mtimeMs}\0${stats.ctimeMs}\0${stats.size}\0${stats.ino}\0${contentHash}`
-    : `${pathKey}\0${stats.mtimeMs}\0${stats.ctimeMs}\0${stats.size}\0${stats.ino}`
+  const signature = contentHash ? `${statKey}\0${contentHash}` : statKey
   return { signature, stats, ...(contentText !== undefined ? { contentText } : {}) }
+}
+
+/** True iff `repoPath` is an existing host directory with no enclosing Git repository up to the filesystem root. */
+export async function isConfirmedNonGitHostDirectory(repoPath: string): Promise<boolean> {
+  if (
+    !isEligibleHostPathForNonGitShortCircuit(repoPath) ||
+    !(await isExistingDirectory(repoPath))
+  ) {
+    return false
+  }
+  const isNonGit = (await findEnclosingGitDir(repoPath, {})) === null
+  if (isNonGit) {
+    knownRepoLocations.set(repoLocationKey(repoPath), 'non-git')
+  }
+  return isNonGit
 }
