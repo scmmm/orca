@@ -10,6 +10,7 @@ import {
   notifyGhPrimaryRateLimit,
   type GhRateLimitBucket
 } from './gh-rate-limit-breaker'
+import { resolveWindowsPathExecutableAsync } from '@orca/process-host/windows-path-executable'
 import { extractExecError, parseRetryAfterMs } from '../process-capture/exec-error'
 import { resolveCommandAsync, type ResolvedCommand } from '../host-routing/wsl-command-resolution'
 import { resolveDefaultWslCliFallback } from './default-wsl-cli-fallback'
@@ -164,16 +165,20 @@ export async function ghExecFileWithScopeAsync(
   let lastError: unknown
   let attemptedHostFallback = false
   let attemptedDefaultWslFallback = false
-  // A missing WSL gh can fail during token resolution; fall back and resolve credentials on the new host.
-  const tryHostFallbackAfterBoundResolveFailure = (error: unknown): boolean => {
-    if (attemptedHostFallback) {
+  // A missing WSL gh can fail during token resolution or execution; fall back and resolve on the Windows host asynchronously.
+  const tryHostFallback = async (stderr: string): Promise<boolean> => {
+    if (attemptedHostFallback || !canFallBackToHostGitHubCli('gh', args, resolved, stderr)) {
       return false
     }
-    const { stderr } = extractExecError(error)
-    if (!canFallBackToHostGitHubCli('gh', args, resolved, stderr)) {
-      return false
-    }
-    resolved = resolveHostGitHubCli('gh', args)
+    const hostResolved = resolveHostGitHubCli('gh', args)
+    resolved =
+      process.platform === 'win32'
+        ? {
+            ...hostResolved,
+            command: 'gh',
+            binary: await resolveWindowsPathExecutableAsync(hostResolved.binary, options.env)
+          }
+        : hostResolved
     attemptedHostFallback = true
     boundEnvResolvedKey = null
     assertGhRateLimitScopeAvailable(args, options, resolved, rateLimitBucket, rateLimitExempt)
@@ -266,7 +271,7 @@ export async function ghExecFileWithScopeAsync(
       }
       lastError = err
       if (isGhBoundAccountError(err)) {
-        if (tryHostFallbackAfterBoundResolveFailure(err)) {
+        if (await tryHostFallback(extractExecError(err).stderr)) {
           attempt = -1
           continue
         }
@@ -297,12 +302,7 @@ export async function ghExecFileWithScopeAsync(
           continue
         }
       }
-      if (!attemptedHostFallback && canFallBackToHostGitHubCli('gh', args, resolved, stderr)) {
-        resolved = resolveHostGitHubCli('gh', args)
-        attemptedHostFallback = true
-        // Resolve the token again on the new execution host.
-        boundEnvResolvedKey = null
-        assertGhRateLimitScopeAvailable(args, options, resolved, rateLimitBucket, rateLimitExempt)
+      if (await tryHostFallback(stderr)) {
         attempt = -1
         continue
       }

@@ -1,6 +1,10 @@
 import type { SpawnOptions as NodeSpawnOptions } from 'node:child_process'
 import { buildWindowsCmdShimCommandLine, isCmdInterpretedProgram } from './windows-command-line'
-import { resolveWindowsCmdShim } from './windows-cmd-shim-resolution'
+import {
+  resolveWindowsCmdShim,
+  resolveWindowsCmdShimAsync,
+  type WindowsCmdShimResolution
+} from './windows-cmd-shim-resolution'
 import {
   nativeExecutableResolver,
   type NativeExecutableSelection
@@ -21,8 +25,14 @@ export type ResolvedSpawn = {
   options: NodeSpawnOptions
 }
 
+export type { WindowsCmdShimResolution }
+
 /** Host-independent for Windows tests; recognized shim I/O failures fall back to cmd.exe. */
-export function resolveSpawn(spec: ProcessSpec, platform: NodeJS.Platform): ResolvedSpawn {
+export function resolveSpawn(
+  spec: ProcessSpec,
+  platform: NodeJS.Platform,
+  resolvedShim?: WindowsCmdShimResolution | null
+): ResolvedSpawn {
   const args = spec.args ?? []
   assertWslNotLatchedAbsent(spec.program)
   assertWslDistroAllowed(spec.program, args)
@@ -47,7 +57,10 @@ export function resolveSpawn(spec: ProcessSpec, platform: NodeJS.Platform): Reso
   }
 
   // Direct shim resolution avoids cmd escaping, EDR obfuscation flags, and multiline-argument limits.
-  const shim = resolveWindowsCmdShim(program, spec.env ?? process.env)
+  const shim =
+    resolvedShim === undefined
+      ? resolveWindowsCmdShim(program, spec.env ?? process.env)
+      : resolvedShim
   if (shim) {
     return {
       file: shim.program,
@@ -73,18 +86,34 @@ export function resolveSpawn(spec: ProcessSpec, platform: NodeJS.Platform): Reso
 export type AsyncSpawnExecutable = {
   selection?: NativeExecutableSelection
   program?: string
+  shim?: WindowsCmdShimResolution | null
 }
 
-/** Async pre-spawn PATH resolution for macOS and bare Windows executables so slow dirs block no other launches. */
+/** Async pre-spawn PATH and Windows cmd-shim resolution so slow dirs block no other launches. */
 export function resolveSpawnExecutableAsync(
   program: string,
   env?: NodeJS.ProcessEnv
 ): Promise<AsyncSpawnExecutable> | null {
-  if (process.platform === 'win32' && isBareWindowsExecutable(program)) {
-    return resolveWindowsPathExecutableAsync(program, env ?? process.env).then(
-      (resolved) => ({ program: resolved }),
-      () => ({})
-    )
+  if (process.platform === 'win32') {
+    const effectiveEnv = env ?? process.env
+    if (isBareWindowsExecutable(program)) {
+      return resolveWindowsPathExecutableAsync(program, effectiveEnv).then(
+        async (resolved) =>
+          isCmdInterpretedProgram(resolved)
+            ? {
+                program: resolved,
+                shim: await resolveWindowsCmdShimAsync(resolved, effectiveEnv).catch(() => null)
+              }
+            : { program: resolved },
+        () => ({})
+      )
+    }
+    if (isCmdInterpretedProgram(program)) {
+      return resolveWindowsCmdShimAsync(program, effectiveEnv).then(
+        (shim) => ({ shim }),
+        () => ({})
+      )
+    }
   }
   if (process.platform === 'darwin') {
     return nativeExecutableResolver.resolveAsync(program, env).then(

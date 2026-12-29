@@ -15,7 +15,7 @@ export {
   isCodexAppServerUnsupportedError,
   isCodexMethodNotFoundError
 } from './codex-app-server-request-error'
-import { withCliRuntimeOnPath } from '../../../shared/shell/command-resolution/node-cli-command-resolution'
+import { withCliRuntimeOnPathAsync } from '../../../shared/shell/command-resolution/node-cli-command-async-resolution'
 import {
   killCodexAppServerProcessTree,
   spawnCodexAppServerProcess,
@@ -100,7 +100,11 @@ async function runCodexAppServerSessionOnce<T>(
   const pairedEnv =
     typeof invocation.cliPath === 'function'
       ? await invocation.cliPath(childEnv)
-      : (invocation.cliPath && withCliRuntimeOnPath(invocation.cliPath, childEnv)) || childEnv
+      : invocation.cliPath
+        ? await withCliRuntimeOnPathAsync(invocation.cliPath, childEnv, {
+            signal: invocation.signal
+          })
+        : childEnv
   invocation.signal?.throwIfAborted()
   const managed = spawnManagedProviderProcess(
     { command: invocation.command, args: invocation.args, cwd: invocation.cwd },

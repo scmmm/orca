@@ -10,7 +10,6 @@ import {
 // What a structured Claude child's environment is built from, shared by its launch and the
 // `--version` probe that runs the same binary.
 
-import { withCliRuntimeOnPath } from '../../../../shared/shell/command-resolution/node-cli-command-resolution'
 import { withCliRuntimeOnPathAsync } from '../../../../shared/shell/command-resolution/node-cli-command-async-resolution'
 import { applyClaudeEnvPatch } from '../../../claude-accounts/runtime-auth/environment'
 import { resolveClaudeCommandAsync } from '../../../codex-cli/command'
@@ -104,24 +103,20 @@ async function readClaudeChildEnvSources(deps: ClaudeEnvDeps): Promise<ClaudeChi
 // Merge onto the shell environment to retain PATH and ambient Anthropic auth.
 export function claudeChildEnv(
   sources: ClaudeChildEnvSources,
-  decorateEnv: (env: Record<string, string>) => Record<string, string> = (env) => env,
+  decorateEnv: ((env: Record<string, string>) => Record<string, string>) | undefined,
   /** False when the session's seal pairs the CLI runtime itself, behind this app's CLI. */
-  { runtimeOnPath = true }: { runtimeOnPath?: boolean } = {}
-): Record<string, string> {
-  const inherited = withoutInheritedClaudeConfigDir(sources.inheritedEnv, process.platform)
-  stripInheritedAgentSessionEnv(inherited)
-  const env = decorateEnv(overlayEnvironmentVariables(inherited, sources.overlay, process.platform))
-  return runtimeOnPath
-    ? withCliRuntimeOnPath(sources.command, env, { platform: process.platform })
-    : env
-}
-
-/** Async counterpart to claudeChildEnv, keeping runtime PATH pairing off the main thread. */
-export async function claudeChildEnvAsync(
+  options: { runtimeOnPath: false }
+): Record<string, string>
+export function claudeChildEnv(
+  sources: ClaudeChildEnvSources,
+  decorateEnv?: (env: Record<string, string>) => Record<string, string>,
+  options?: { runtimeOnPath?: boolean; signal?: AbortSignal }
+): Promise<Record<string, string>>
+export function claudeChildEnv(
   sources: ClaudeChildEnvSources,
   decorateEnv: (env: Record<string, string>) => Record<string, string> = (env) => env,
   { runtimeOnPath = true, signal }: { runtimeOnPath?: boolean; signal?: AbortSignal } = {}
-): Promise<Record<string, string>> {
+): Record<string, string> | Promise<Record<string, string>> {
   const inherited = withoutInheritedClaudeConfigDir(sources.inheritedEnv, process.platform)
   stripInheritedAgentSessionEnv(inherited)
   const env = decorateEnv(overlayEnvironmentVariables(inherited, sources.overlay, process.platform))
@@ -131,6 +126,15 @@ export async function claudeChildEnvAsync(
         ...(signal ? { signal } : {})
       })
     : env
+}
+
+/** Async counterpart to claudeChildEnv, keeping runtime PATH pairing off the main thread. */
+export async function claudeChildEnvAsync(
+  sources: ClaudeChildEnvSources,
+  decorateEnv: (env: Record<string, string>) => Record<string, string> = (env) => env,
+  options: { runtimeOnPath?: boolean; signal?: AbortSignal } = {}
+): Promise<Record<string, string>> {
+  return claudeChildEnv(sources, decorateEnv, options)
 }
 
 /** Keeps runtime PATH pairing off the main thread. */

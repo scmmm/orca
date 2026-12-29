@@ -115,9 +115,17 @@ export function installMainProcessLaunchers(): void {
     }
   })
   if (workerDisabled()) {
+    setDefaultProcessLauncher(null)
     setDefaultWindowsTaskkillLauncher(null)
     return
   }
+  setDefaultProcessLauncher((spec, outputCapture) =>
+    (spec.terminationBarrier === undefined || typeof spec.terminationBarrier === 'boolean') &&
+    !spec.onChildTerminated &&
+    !spec.onTreeTerminationVerified
+      ? launchProcessSpecOnWindowsWorker(spec, undefined, () => {}, true, outputCapture)
+      : null
+  )
   setDefaultWindowsTaskkillLauncher((pid, root) => {
     const handle: unknown = root
     const owned = handle instanceof WorkerThreadChildProcess ? handle : undefined

@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs'
 import type { Worker } from 'node:worker_threads'
 import { spawnWorkerThread } from '../worker-threads/worker-thread-spawn'
 import { LazyWorkerThreadHost } from '../worker-threads/lazy-worker-thread-host'
@@ -12,7 +11,7 @@ import type {
   DetectionDirectoryResponse
 } from './command-path-directory-worker-protocol'
 
-const IDLE_TEARDOWN_MS = 10_000
+const IDLE_TEARDOWN_MS = 60_000
 const REQUEST_TIMEOUT_MS = 10_000
 const MAX_PENDING_LISTINGS = 16
 
@@ -21,9 +20,6 @@ function createWorker(): Worker {
     currentWorkerEntryLayout(__dirname),
     'command-path-directory-worker-entry.js'
   )
-  if (!existsSync(workerPath)) {
-    throw new Error(`Detection directory worker entry not found: ${workerPath}`)
-  }
   return spawnWorkerThread(workerPath, { name: 'orca-command-path-directory' })
 }
 
