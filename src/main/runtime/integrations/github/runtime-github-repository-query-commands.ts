@@ -5,6 +5,7 @@ import type {
   ListWorkItemsResult
 } from '../../../../shared/github/work-items/work-item-types'
 import type { IssueSourcePreference, Repo } from '../../../../shared/repository/repo-types'
+import type { GitAdmissionTier } from '../../../../shared/rpc-contract/source-control/git-admission-tier-params'
 import type { LocalProjectGhExecOptions } from '../../../workspaces/execution-host/project-runtime-git-options'
 import { countWorkItems } from '../../../github/client/list/count-work-items'
 import { getWorkItem, getWorkItemByOwnerRepo } from '../../../github/client/fetch/get-work-item'
@@ -179,10 +180,14 @@ export class RuntimeGitHubRepositoryQueryCommands {
   /** The GitHub repo the project's issues live in, by its issue source setting; null when unknown. */
   async getRepoIssueSource(
     repoSelector: RuntimeRepoSelector,
-    preference?: IssueSourcePreference
+    preference?: IssueSourcePreference,
+    requestOptions?: { admissionTier?: GitAdmissionTier }
   ): Promise<GitHubOwnerRepo | null> {
     const repo = await this.deps.resolveRepo(repoSelector)
-    const options = { ...this.deps.getLocalGitArgs(repo)[0], admissionTier: 'background' as const }
+    const options = {
+      ...this.deps.getLocalGitArgs(repo)[0],
+      ...(requestOptions?.admissionTier ? { admissionTier: requestOptions.admissionTier } : {})
+    }
     await assertWslUncPathRunning(repo.path, options.wslDistro)
     const { source } = await resolveIssueGitHubApiRepositorySource(
       repo.path,

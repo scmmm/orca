@@ -51,25 +51,36 @@ function readCachedOriginKey(repo: Repo | null): string | null {
 }
 
 type ReferenceSourceLookup = {
-  originKey: string
   expiresAt: number
   /** Undefined means the read failed and can be retried. */
   request: Promise<string | null | undefined>
 }
 
-const ISSUE_SOURCE_TTL_MS = 30_000
-const issueSourceLookups = new WeakMap<Repo, ReferenceSourceLookup>()
+const ISSUE_SOURCE_TTL_MS = 5 * 60_000
+const ISSUE_SOURCE_RETRY_MS = 30_000
+const ISSUE_SOURCE_MAX_ENTRIES = 256
+const issueSourceLookups = new Map<string, ReferenceSourceLookup>()
+
+function issueSourceCacheKey(repo: Repo, originKey: string): string | null {
+  const host = githubPreviewRepoAuthorityKey(repo)
+  return host ? `${host}:${repo.id}:${repo.issueSourcePreference ?? 'auto'}:${originKey}` : null
+}
 
 function resolveReferenceSource(repo: Repo, originKey: string): Promise<string | null | undefined> {
-  const lookup = issueSourceLookups.get(repo)
-  if (lookup?.originKey === originKey && lookup.expiresAt > Date.now()) {
-    return lookup.request
-  }
-  const authority = parseHostAuthorityKey(githubPreviewRepoAuthorityKey(repo))
-  if (!authority) {
+  const cacheKey = issueSourceCacheKey(repo, originKey)
+  const authority = cacheKey ? parseHostAuthorityKey(githubPreviewRepoAuthorityKey(repo)) : null
+  if (!cacheKey || !authority) {
     return Promise.resolve(null)
   }
+  const now = Date.now()
+  const lookup = issueSourceLookups.get(cacheKey)
+  if (lookup && lookup.expiresAt > now) {
+    issueSourceLookups.delete(cacheKey)
+    issueSourceLookups.set(cacheKey, lookup)
+    return lookup.request
+  }
   const { target, at } = hostRouteForAuthority(authority)
+  let failed = false
   const request = callRuntimeRpc(
     target,
     'github.repoIssueSource',
@@ -85,13 +96,21 @@ function resolveReferenceSource(repo: Repo, originKey: string): Promise<string |
       ) {
         return repoUpstreamIdentityKey(repo, originKey) ?? originKey
       }
+      failed = true
       return undefined
     })
     .finally(() => {
-      entry.expiresAt = Date.now() + ISSUE_SOURCE_TTL_MS
+      entry.expiresAt = Date.now() + (failed ? ISSUE_SOURCE_RETRY_MS : ISSUE_SOURCE_TTL_MS)
     })
-  const entry = { originKey, expiresAt: Infinity, request }
-  issueSourceLookups.set(repo, entry)
+  const entry: ReferenceSourceLookup = { expiresAt: Infinity, request }
+  issueSourceLookups.delete(cacheKey)
+  issueSourceLookups.set(cacheKey, entry)
+  if (issueSourceLookups.size > ISSUE_SOURCE_MAX_ENTRIES) {
+    const oldestKey = issueSourceLookups.keys().next().value
+    if (oldestKey !== undefined) {
+      issueSourceLookups.delete(oldestKey)
+    }
+  }
   return request
 }
 
@@ -170,14 +189,13 @@ export function useNativeChatGitHubRepo(
   }))
   const originKey = resolved.repo === repo ? resolved.originKey : readCachedOriginKey(repo)
   const failed = resolved.repo === repo && resolved.failed
+  const id = needsIssueSource && repo && originKey ? issueSourceCacheKey(repo, originKey) : null
   const [issueSource, setIssueSource] = useState<{
-    repo: Repo
-    originKey: string
+    id: string
     sourceKey: string | null
     retryNeeded: boolean
   } | null>(null)
-  const currentIssueSource =
-    issueSource?.repo === repo && issueSource.originKey === originKey ? issueSource : null
+  const currentIssueSource = id && issueSource?.id === id ? issueSource : null
   const issueSourceKey = currentIssueSource?.sourceKey ?? null
   const retryIssueSource = currentIssueSource?.retryNeeded === true
 
@@ -198,42 +216,37 @@ export function useNativeChatGitHubRepo(
   }, [repo, attempt])
 
   useEffect(() => {
-    if (!isVisible || !repo || !originKey || !needsIssueSource) {
+    if (!isVisible || !repo || !originKey || !id || currentIssueSource) {
       return
     }
     let cancelled = false
     void resolveReferenceSource(repo, originKey).then((sourceKey) => {
       if (!cancelled) {
-        setIssueSource({
-          repo,
-          originKey,
-          sourceKey: sourceKey ?? null,
-          retryNeeded: sourceKey === undefined
-        })
+        setIssueSource({ id, sourceKey: sourceKey ?? null, retryNeeded: sourceKey === undefined })
       }
     })
     return () => {
       cancelled = true
     }
-  }, [isVisible, repo, originKey, needsIssueSource])
+  }, [isVisible, repo, originKey, id, currentIssueSource])
 
   useEffect(() => {
-    if (!isVisible || !repo || !originKey || !needsIssueSource || !retryIssueSource) {
+    if (!isVisible || !repo || !originKey || !id || !retryIssueSource) {
       return
     }
     let cancelled = false
     const retry = setTimeout(() => {
       void resolveReferenceSource(repo, originKey).then((sourceKey) => {
         if (!cancelled) {
-          setIssueSource({ repo, originKey, sourceKey: sourceKey ?? null, retryNeeded: false })
+          setIssueSource({ id, sourceKey: sourceKey ?? null, retryNeeded: false })
         }
       })
-    }, ISSUE_SOURCE_TTL_MS)
+    }, ISSUE_SOURCE_RETRY_MS)
     return () => {
       cancelled = true
       clearTimeout(retry)
     }
-  }, [isVisible, repo, originKey, needsIssueSource, retryIssueSource])
+  }, [isVisible, repo, originKey, id, retryIssueSource])
 
   // A failed origin lookup is cached briefly; ask again once it expires so cards recover.
   useEffect(() => {

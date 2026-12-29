@@ -1,5 +1,9 @@
 import type { StructuredAgentResolutionOperation } from '../agent-launch/structured-agent-command-resolution'
-import type { AgentModelCatalogListingAdmission } from './agent-model-catalog-admission'
+import {
+  AGENT_MODEL_CATALOG_BACKGROUND_PRIORITY,
+  AGENT_MODEL_CATALOG_INTERACTIVE_PRIORITY,
+  type AgentModelCatalogListingAdmission
+} from './agent-model-catalog-admission'
 import { startSpan } from '../../observability/tracer'
 import {
   agentModelCatalogProbeUnavailability,
@@ -40,6 +44,7 @@ export type AgentModelCatalogListingBudget = {
   /** Service shutdown retires the listing immediately, without the holder release grace. */
   lifetime?: AbortSignal
   admission?: AgentModelCatalogListingAdmission
+  priority?: 'interactive' | 'background'
 }
 
 export type InFlightListing = {
@@ -47,7 +52,7 @@ export type InFlightListing = {
   targets: Set<string>
   current: () => boolean
   /** Adds a queued holder until its signal aborts; admitted probes need none. */
-  hold: (signal: AbortSignal | undefined) => void
+  hold: (signal: AbortSignal | undefined, interactive?: boolean) => void
   flush: (model?: string) => void
   promise: Promise<AgentModelCatalogEntry | null>
   finish: (entry: AgentModelCatalogEntry | null) => void
@@ -108,11 +113,11 @@ export function refreshAgentModelCatalogListing(input: {
   ) => AgentModelCatalogEntry | null
 }): Promise<AgentModelCatalogEntry | null> {
   const { fingerprint, agent, listModels } = input
-  const { signal, lifetime, admission, deadline: budgetDeadline } = input.budget ?? {}
+  const { signal, lifetime, admission, deadline: budgetDeadline, priority } = input.budget ?? {}
   let deadline = budgetDeadline
   const existing = input.refreshes.get(fingerprint)
   if (existing) {
-    existing.hold(signal)
+    existing.hold(signal, priority === 'interactive')
     demandAgentModelEfforts(existing, input.selectedModel, input.maxTargets)
     return existing.promise
   }
@@ -122,6 +127,7 @@ export function refreshAgentModelCatalogListing(input: {
   const holders = new Map<AbortSignal, () => void>()
   // A listing started without a signal is held until it settles.
   let admitted = false
+  let promoted = priority === 'interactive'
   const queuedAt = Date.now()
   let held = signal === undefined
   const setDeadline = (next: number | undefined): void => {
@@ -137,7 +143,10 @@ export function refreshAgentModelCatalogListing(input: {
     targets: new Set(input.selectedModel ? [input.selectedModel] : []),
     current: () =>
       !lifetime?.aborted && (admitted || deadline === undefined || Date.now() < deadline),
-    hold: (holder) => {
+    hold: (holder, interactive) => {
+      if (interactive) {
+        promoted = true
+      }
       if (!held && holder && !holder.aborted && !holders.has(holder)) {
         setDeadline(budgetDeadline)
         const abandon = (): void => {
@@ -235,7 +244,11 @@ export function refreshAgentModelCatalogListing(input: {
       publish(observation.read(), true)
     }
     try {
-      release = await admission?.acquire(0, stopped.signal)
+      const rank = () =>
+        promoted || (priority !== 'background' && (holders.size > 1 || flight.targets.size > 0))
+          ? AGENT_MODEL_CATALOG_INTERACTIVE_PRIORITY
+          : AGENT_MODEL_CATALOG_BACKGROUND_PRIORITY
+      release = await admission?.acquire(rank, stopped.signal)
       if (!current()) {
         span.end()
         return
