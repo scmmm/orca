@@ -12,6 +12,7 @@ import {
   canUseCachedTrackedUpstreamBranch,
   doesTrackedUpstreamCacheConfigSignatureMatch,
   getTrackedUpstreamRoute,
+  isTrackedUpstreamSnapshotFresh,
   type TrackedUpstreamBranch,
   type TrackedUpstreamSnapshot,
   type TrackedUpstreamSnapshotCacheEntry,
@@ -138,7 +139,7 @@ async function lookupTrackedUpstreamSnapshot(
   const routeIsCurrent = () =>
     getTrackedUpstreamRoute(repoPath, connectionId, localGitOptions).runsIn === route.runsIn
   const serves = (value: TrackedUpstreamSnapshot): boolean =>
-    value.expiresAt > Date.now() &&
+    isTrackedUpstreamSnapshotFresh(value, Date.now()) &&
     canUseCachedTrackedUpstreamBranch(value, branchName) &&
     (!includeReviewSources || value.reviewSourceResolver !== undefined)
   const validate = async (
@@ -150,7 +151,7 @@ async function lookupTrackedUpstreamSnapshot(
       repoPath,
       route,
       allowUnsignedHit
-    )) && value.expiresAt > Date.now()
+    )) && isTrackedUpstreamSnapshotFresh(value, Date.now())
   const join = async (
     probe: Promise<TrackedUpstreamSnapshotProbeResult>
   ): Promise<TrackedUpstreamSnapshotProbeResult | undefined> => {
@@ -174,7 +175,7 @@ async function lookupTrackedUpstreamSnapshot(
         return snapshotFromEntry(cached)
       }
       deleteTrackedUpstreamSnapshot(cacheKey, cached)
-    } else if (cached.expiresAt <= Date.now()) {
+    } else if (!isTrackedUpstreamSnapshotFresh(cached, Date.now())) {
       deleteTrackedUpstreamSnapshot(cacheKey, cached)
     }
     // A valid entry that lacks this branch or a resolver stays until a successful probe replaces it.
@@ -200,7 +201,8 @@ async function lookupTrackedUpstreamSnapshot(
     connectionId,
     localGitOptions,
     includeReviewSources ? branchName : undefined,
-    route
+    route,
+    includeReviewSources && !force ? trackedUpstreamSnapshotCache.get(cacheKey) : undefined
   )
   trackedUpstreamSnapshotInFlight.set(cacheKey, probe)
   let result: TrackedUpstreamSnapshotProbeResult
@@ -212,12 +214,12 @@ async function lookupTrackedUpstreamSnapshot(
     }
     superseded = trackedUpstreamSnapshotGenerations.get(cacheKey) !== generation
     const now = Date.now()
-    if (result.cacheable && !superseded && result.expiresAt > now) {
+    if (result.cacheable && !superseded && isTrackedUpstreamSnapshotFresh(result, now)) {
       const previous =
         force && !includeReviewSources ? trackedUpstreamSnapshotCache.get(cacheKey) : undefined
       if (
         previous?.reviewSourceResolver &&
-        previous.expiresAt > now &&
+        isTrackedUpstreamSnapshotFresh(previous, now) &&
         (!route.signed ||
           (result.gitConfigSignature && previous.gitConfigSignature === result.gitConfigSignature))
       ) {
@@ -226,6 +228,10 @@ async function lookupTrackedUpstreamSnapshot(
       }
       publishTrackedUpstreamSnapshot(cacheKey, {
         ...(result.gitConfigSignature ? { gitConfigSignature: result.gitConfigSignature } : {}),
+        ...(result.globalConfigSignature
+          ? { globalConfigSignature: result.globalConfigSignature }
+          : {}),
+        ...(result.branchRefsStamp ? { branchRefsStamp: result.branchRefsStamp } : {}),
         upstreamsByBranchName: result.upstreamsByBranchName,
         ...(result.rawUpstreamsByBranchName
           ? { rawUpstreamsByBranchName: result.rawUpstreamsByBranchName }

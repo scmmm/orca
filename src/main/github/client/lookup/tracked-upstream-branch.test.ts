@@ -104,6 +104,48 @@ describe('tracked upstream lookups follow each linked worktree’s effective con
     expect(callsIn(worktreePath)).toHaveLength(3)
   })
 
+  it('reuses ref+config stamps past 10m across path spellings and invalidates immediately on ref or config edits', async () => {
+    const { repoPath } = fixture
+    const altPath = process.platform === 'win32' ? repoPath.replaceAll('\\', '/') : `${repoPath}/`
+    const realNow = Date.now()
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      // Advance past the 2s racy-write window so file mtimes settle cleanly before the cold read.
+      vi.setSystemTime(realNow + 5_000)
+
+      await expect(getTrackedUpstreamBranch(repoPath, 'feature')).resolves.toEqual({
+        remoteName: 'origin',
+        branchName: 'feature'
+      })
+      gitCalls.length = 0
+
+      // Upgrading to review sources reuses cached raw upstreams without a second for-each-ref.
+      await expect(getReviewBranchSource(altPath, 'feature')).resolves.toEqual(mainSource)
+      expect(gitCalls.filter((call) => call.args[0] === 'for-each-ref')).toHaveLength(0)
+
+      // Advancing past 10 minutes with unchanged refs & config triggers zero git spawns.
+      vi.setSystemTime(Date.now() + 11 * 60_000)
+      gitCalls.length = 0
+      await expect(getTrackedUpstreamBranch(altPath, 'feature')).resolves.toEqual({
+        remoteName: 'origin',
+        branchName: 'feature'
+      })
+      await expect(getReviewBranchSource(repoPath, 'feature')).resolves.toEqual(mainSource)
+      expect(gitCalls).toEqual([])
+
+      // External branch creation invalidates via BranchRefsStamp immediately.
+      fixtureGit(repoPath, 'branch', 'fresh-branch')
+      fixtureGit(repoPath, 'config', 'branch.fresh-branch.remote', 'fork')
+      fixtureGit(repoPath, 'config', 'branch.fresh-branch.merge', 'refs/heads/fresh-branch')
+      await expect(getTrackedUpstreamBranch(repoPath, 'fresh-branch')).resolves.toEqual({
+        remoteName: 'fork',
+        branchName: 'fresh-branch'
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each([
     { pushDefault: 'simple', expected: { ...mainSource, pushBranchName: null } },
     { pushDefault: 'upstream', expected: { ...mainSource, pushBranchName: null } },

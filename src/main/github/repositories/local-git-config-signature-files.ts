@@ -10,6 +10,7 @@ import {
 } from '../../git/source-control/input-stamps/stamped-git-config-parser'
 import { getDiscoveredSystemConfigFiles } from '../../git/source-control/input-stamps/discovered-system-git-config'
 import { DIFF_STAMP_RACY_WRITE_MARGIN_MS } from '../../git/source-control/input-stamps/worktree-diff-stamp'
+import { BoundedMap } from '#shared/collections/bounded-map'
 import { isDefinitiveAbsence } from '../../../shared/errors/definitive-filesystem-absence'
 
 const MAX_RACY_CONFIG_HASH_BYTES = 64 * 1024
@@ -178,14 +179,28 @@ export function gitConfigEnvSignatureKey(): string {
   ])
 }
 
+const knownRepoLocations = new BoundedMap<string, { gitDir: string; commonDir: string }>({
+  maxEntries: 256
+})
+
+/** Last enclosing Git location resolved during `resolveRepoLocalGitConfigRoots` for this path. */
+export function peekKnownRepoLocation(
+  repoPath: string
+): { gitDir: string; commonDir: string } | undefined {
+  return knownRepoLocations.get(normalizeConfigPathKey(repoPath))
+}
+
 /** Resolve repo-local config roots only (`commonDir/config` and `gitDir/config.worktree`). */
 export async function resolveRepoLocalGitConfigRoots(
   repoPath: string
 ): Promise<{ headPath: string; configPaths: readonly string[] } | null> {
+  const pathKey = normalizeConfigPathKey(repoPath)
+  knownRepoLocations.delete(pathKey)
   const located = await findEnclosingGitDir(repoPath, {})
   if (!located) {
     return null
   }
+  knownRepoLocations.set(pathKey, located)
   return {
     headPath: join(located.gitDir, 'HEAD'),
     configPaths: [join(located.commonDir, 'config'), join(located.gitDir, 'config.worktree')]

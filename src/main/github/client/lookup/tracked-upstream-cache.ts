@@ -4,7 +4,15 @@ import type { GitHubRepositoryIdentity as OwnerRepo } from '#shared/github/repos
 import { readLocalGitConfigSignature } from '../../repositories/local-git-config-signature'
 import { githubRepoIdentityKey } from '#shared/github/repositories/repository-identity-key'
 import { predictLocalGitRunsIn } from '../../../git/command-runner/host-routing/git-runs-in'
+import { normalizeRuntimePathForComparison } from '#shared/file-access/cross-platform-path'
 import { stripWin32LongPathPrefix } from '#shared/file-access/windows-path-access'
+import {
+  haveBranchRefsChanged,
+  readBranchRefsStamp,
+  type BranchRefsStamp
+} from '../../../git/refs/snapshot/branch-refs-stamp'
+import { readGlobalAndSystemGitConfigSignature } from '../../../git/remotes/effective-git-config-signature'
+import { peekKnownRepoLocation } from '../../repositories/local-git-config-signature-files'
 export type TrackedUpstreamBranch = {
   remoteName: string
   branchName: string
@@ -18,6 +26,8 @@ export const TRACKED_UPSTREAM_SNAPSHOT_CACHE_MAX_ENTRIES = 512
 export type TrackedUpstreamSnapshot = {
   expiresAt: number
   gitConfigSignature?: string
+  globalConfigSignature?: string
+  branchRefsStamp?: BranchRefsStamp
   upstreamsByBranchName: Map<string, TrackedUpstreamBranch | null>
   /** Raw upstream and remote name, parsed lazily for the requested branch. */
   rawUpstreamsByBranchName?: Map<string, string>
@@ -87,9 +97,22 @@ export function finishTrackedUpstreamSnapshotProbe(cacheKey: string, generation:
   }
 }
 
+export function isTrackedUpstreamSnapshotFresh(
+  cached: Pick<
+    TrackedUpstreamSnapshot,
+    'expiresAt' | 'gitConfigSignature' | 'globalConfigSignature' | 'branchRefsStamp'
+  >,
+  now: number
+): boolean {
+  if (cached.branchRefsStamp && cached.gitConfigSignature && cached.globalConfigSignature) {
+    return true
+  }
+  return cached.expiresAt > now
+}
+
 export function pruneTrackedUpstreamSnapshotCache(now: number): void {
   for (const [cacheKey, cached] of trackedUpstreamSnapshotCache) {
-    if (cached.expiresAt <= now) {
+    if (!isTrackedUpstreamSnapshotFresh(cached, now)) {
       trackedUpstreamSnapshotCache.delete(cacheKey)
     }
   }
@@ -154,15 +177,39 @@ export function getTrackedUpstreamRoute(
   connectionId?: string | null,
   localGitOptions: { wslDistro?: string } = {}
 ): TrackedUpstreamRoute {
+  const localPath =
+    !connectionId && process.platform === 'win32' ? stripWin32LongPathPrefix(repoPath) : repoPath
   const runsIn = connectionId
     ? `ssh:${connectionId}`
-    : predictLocalGitRunsIn(repoPath, localGitOptions.wslDistro)
-  const unc = process.platform === 'win32' && /^[\\/]{2}/.test(stripWin32LongPathPrefix(repoPath))
+    : predictLocalGitRunsIn(localPath, localGitOptions.wslDistro)
+  const unc = !connectionId && process.platform === 'win32' && /^[\\/]{2}/.test(localPath)
   return {
-    cacheKey: [runsIn, repoPath].join('\0'),
+    cacheKey: [runsIn, normalizeRuntimePathForComparison(localPath)].join('\0'),
     runsIn,
     signed: runsIn === 'host' && !unc
   }
+}
+
+export async function readTrackedUpstreamRefAndGlobalStamp(
+  repoPath: string,
+  route: TrackedUpstreamRoute,
+  localGitOptions: { wslDistro?: string } = {}
+): Promise<{ branchRefsStamp: BranchRefsStamp; globalConfigSignature: string } | undefined> {
+  if (!route.signed) {
+    return undefined
+  }
+  const located = peekKnownRepoLocation(repoPath)
+  if (!located) {
+    return undefined
+  }
+  const [branchRefsStamp, globalConfigSignature] = await Promise.all([
+    readBranchRefsStamp({ commonDir: located.commonDir, git: localGitOptions }),
+    readGlobalAndSystemGitConfigSignature(repoPath, located)
+  ])
+  if (!branchRefsStamp || branchRefsStamp.tooRecent || !globalConfigSignature) {
+    return undefined
+  }
+  return { branchRefsStamp, globalConfigSignature }
 }
 
 export function readTrackedUpstreamConfigSignature(
@@ -174,9 +221,12 @@ export function readTrackedUpstreamConfigSignature(
     : Promise.resolve(undefined)
 }
 
-/** Signatures cover the caller's own common config, config.worktree, includes and onbranch HEAD. */
+/** Signatures cover common config, config.worktree, includes, and (when stamped) global config + branch refs. */
 export async function doesTrackedUpstreamCacheConfigSignatureMatch(
-  cached: Pick<TrackedUpstreamSnapshotCacheEntry, 'gitConfigSignature'>,
+  cached: Pick<
+    TrackedUpstreamSnapshotCacheEntry,
+    'gitConfigSignature' | 'globalConfigSignature' | 'branchRefsStamp'
+  >,
   repoPath: string,
   route: TrackedUpstreamRoute,
   allowUnsignedHit = false
@@ -187,7 +237,17 @@ export async function doesTrackedUpstreamCacheConfigSignatureMatch(
   if (!cached.gitConfigSignature) {
     return allowUnsignedHit
   }
-  return (await readTrackedUpstreamConfigSignature(repoPath, route)) === cached.gitConfigSignature
+  if ((await readTrackedUpstreamConfigSignature(repoPath, route)) !== cached.gitConfigSignature) {
+    return false
+  }
+  if (cached.branchRefsStamp && cached.globalConfigSignature) {
+    const [refsChanged, currentGlobal] = await Promise.all([
+      haveBranchRefsChanged(cached.branchRefsStamp),
+      readGlobalAndSystemGitConfigSignature(repoPath)
+    ])
+    return !refsChanged && currentGlobal === cached.globalConfigSignature
+  }
+  return true
 }
 
 export function parseRawTrackedUpstreamBranches(stdout: string): Map<string, string> {

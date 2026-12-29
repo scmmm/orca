@@ -8,13 +8,17 @@ import type { GitAdmissionTier } from '#shared/rpc-contract/source-control/git-a
 import { requireReachableGitRoute } from '../../../providers/execution-host-provider-dispatch'
 import { getConnectionExecutionHostId } from '#shared/execution-host/execution-host'
 import { withRepositoryGitCause } from '../../../git/repository-git-cause'
+import { haveBranchRefsChanged } from '../../../git/refs/snapshot/branch-refs-stamp'
+import { readGlobalAndSystemGitConfigSignature } from '../../../git/remotes/effective-git-config-signature'
 import {
   TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS,
   getTrackedUpstreamRoute,
   parseRawTrackedUpstreamBranches,
   readTrackedUpstreamConfigSignature,
+  readTrackedUpstreamRefAndGlobalStamp,
   type TrackedUpstreamBranch,
   type TrackedUpstreamRoute,
+  type TrackedUpstreamSnapshotCacheEntry,
   type TrackedUpstreamSnapshotProbeResult
 } from './tracked-upstream-cache'
 
@@ -38,7 +42,8 @@ export async function probeTrackedUpstreamSnapshot(
   connectionId?: string | null,
   localGitOptions: TrackedUpstreamLocalGitOptions = {},
   reviewBranchName?: string,
-  route: TrackedUpstreamRoute = getTrackedUpstreamRoute(repoPath, connectionId, localGitOptions)
+  route: TrackedUpstreamRoute = getTrackedUpstreamRoute(repoPath, connectionId, localGitOptions),
+  reusableSnapshot?: TrackedUpstreamSnapshotCacheEntry
 ): Promise<TrackedUpstreamSnapshotProbeResult> {
   let routeChanged = false
   const observeGitRuntime = (runsIn: string): void => {
@@ -54,16 +59,33 @@ export async function probeTrackedUpstreamSnapshot(
   if (!routeIsCurrent()) {
     return TRACKED_UPSTREAM_ROUTE_CHANGED
   }
+  const startingStamps = startingGitConfigSignature
+    ? await readTrackedUpstreamRefAndGlobalStamp(repoPath, route, localGitOptions)
+    : undefined
+  if (!routeIsCurrent()) {
+    return TRACKED_UPSTREAM_ROUTE_CHANGED
+  }
   const gitOptions = {
     ...localGitOptions,
     observeGitRuntime,
     ...(process.platform === 'win32' ? { canStart: () => !routeChanged } : {})
   }
-  let { probeFailed, rawUpstreamsByBranchName } = await probeRawTrackedUpstreamBranches(
-    repoPath,
-    connectionId,
-    gitOptions
+  const canReuseRawUpstreams = Boolean(
+    reviewBranchName &&
+    reusableSnapshot?.rawUpstreamsByBranchName?.has(reviewBranchName) &&
+    startingGitConfigSignature !== undefined &&
+    reusableSnapshot.gitConfigSignature === startingGitConfigSignature &&
+    (reusableSnapshot.branchRefsStamp && reusableSnapshot.globalConfigSignature
+      ? reusableSnapshot.globalConfigSignature === startingStamps?.globalConfigSignature &&
+        !(await haveBranchRefsChanged(reusableSnapshot.branchRefsStamp))
+      : reusableSnapshot.expiresAt > Date.now())
   )
+  let { probeFailed, rawUpstreamsByBranchName } = canReuseRawUpstreams
+    ? {
+        probeFailed: false,
+        rawUpstreamsByBranchName: new Map(reusableSnapshot!.rawUpstreamsByBranchName)
+      }
+    : await probeRawTrackedUpstreamBranches(repoPath, connectionId, gitOptions)
   let reviewSourceResolver: GitReviewBranchSourceResolver | undefined
   if (reviewBranchName && !probeFailed && !routeChanged) {
     try {
@@ -92,6 +114,18 @@ export async function probeTrackedUpstreamSnapshot(
     : undefined
   const torn = startingGitConfigSignature !== endingGitConfigSignature
   const coherent = routeIsCurrent() && !torn
+  let stampedRefs = startingStamps
+  if (stampedRefs && coherent && !probeFailed) {
+    const [refsChanged, endingGlobal] = await Promise.all([
+      haveBranchRefsChanged(stampedRefs.branchRefsStamp),
+      readGlobalAndSystemGitConfigSignature(repoPath)
+    ])
+    if (refsChanged || endingGlobal !== stampedRefs.globalConfigSignature) {
+      stampedRefs = undefined
+    }
+  } else {
+    stampedRefs = undefined
+  }
   return {
     // Joined callers and the published entry share the deadline from probe completion.
     expiresAt: Date.now() + TRACKED_UPSTREAM_SNAPSHOT_CACHE_TTL_MS,
@@ -100,6 +134,12 @@ export async function probeTrackedUpstreamSnapshot(
     coherent,
     probeFailed,
     ...(!torn && endingGitConfigSignature ? { gitConfigSignature: endingGitConfigSignature } : {}),
+    ...(stampedRefs
+      ? {
+          branchRefsStamp: stampedRefs.branchRefsStamp,
+          globalConfigSignature: stampedRefs.globalConfigSignature
+        }
+      : {}),
     upstreamsByBranchName: EMPTY_UPSTREAMS_MAP,
     rawUpstreamsByBranchName,
     ...(reviewSourceResolver ? { reviewSourceResolver } : {})

@@ -196,9 +196,9 @@ describe('tracked upstream snapshot concurrency', () => {
     expect(trackedUpstreamSnapshotCache.size).toBe(0)
     await answerRefs('refs/remotes/fork/fork-feature', repo)
     await expect(lookup).resolves.toEqual({ remoteName: 'fork', branchName: 'fork-feature' })
-    expect([...trackedUpstreamSnapshotCache.keys()]).toEqual([`wsl:ubuntu\0${repo}`])
+    expect([...trackedUpstreamSnapshotCache.keys()]).toEqual(['wsl:ubuntu\0c:/fixture/repo'])
     expect(
-      trackedUpstreamSnapshotCache.get(`wsl:ubuntu\0${repo}`)?.gitConfigSignature
+      trackedUpstreamSnapshotCache.get('wsl:ubuntu\0c:/fixture/repo')?.gitConfigSignature
     ).toBeUndefined()
   })
 
